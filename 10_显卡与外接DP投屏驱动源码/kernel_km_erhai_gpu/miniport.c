@@ -32,11 +32,33 @@ static VOID RegisterHardwareInfo(PDEVICE_OBJECT device) {
     ZwSetValueKey(key,&name,0,REG_QWORD,&wideBytes,sizeof(wideBytes));
     ZwClose(key);
 }
+/* One latest marker and one sticky failure per build. The old StartDiag
+ * belongs to whichever version started last, including a rollback.
+ * Diagnostic I/O is best effort, never part of the DDI return status. */
+static NTSTATUS LoadMark(ULONG phase, NTSTATUS status) {
+    if (KeGetCurrentIrql()!=PASSIVE_LEVEL) return status;
+    ULONGLONG tick=KeQueryInterruptTime();
+    ULONG data[6]={1,225,phase,(ULONG)status,(ULONG)tick,(ULONG)(tick>>32)};
+    UNICODE_STRING path=RTL_CONSTANT_STRING(L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\qcom_gpu");
+    UNICODE_STRING latest=RTL_CONSTANT_STRING(L"ErhaiLoad225");
+    UNICODE_STRING failed=RTL_CONSTANT_STRING(L"ErhaiLoadFail225");
+    OBJECT_ATTRIBUTES oa;
+    InitializeObjectAttributes(&oa,&path,OBJ_KERNEL_HANDLE|OBJ_CASE_INSENSITIVE,NULL,NULL);
+    HANDLE key=NULL;
+    if (NT_SUCCESS(ZwOpenKey(&key,KEY_SET_VALUE,&oa))) {
+        (VOID)ZwSetValueKey(key,&latest,0,REG_BINARY,data,sizeof(data));
+        if (!NT_SUCCESS(status))
+            (VOID)ZwSetValueKey(key,&failed,0,REG_BINARY,data,sizeof(data));
+        ZwClose(key);
+    }
+    return status;
+}
 static NTSTATUS Add(PDEVICE_OBJECT device,PVOID *context) {
+    (VOID)LoadMark(4,STATUS_PENDING);
     A830_ADAPTER *a=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*a),GPU_TAG);
-    if(!a)return STATUS_INSUFFICIENT_RESOURCES;
+    if(!a)return LoadMark(5,STATUS_INSUFFICIENT_RESOURCES);
     a->BrightnessWork=IoAllocateWorkItem(device);
-    if(!a->BrightnessWork){ExFreePoolWithTag(a,GPU_TAG);return STATUS_INSUFFICIENT_RESOURCES;}
+    if(!a->BrightnessWork){ExFreePoolWithTag(a,GPU_TAG);return LoadMark(6,STATUS_INSUFFICIENT_RESOURCES);}
     KeInitializeEvent(&a->BrightnessIdle,NotificationEvent,TRUE);
     RegisterHardwareInfo(device);
 
@@ -58,7 +80,7 @@ static NTSTATUS Add(PDEVICE_OBJECT device,PVOID *context) {
         InitializeObjectAttributes(&cbOa,&cbName,OBJ_CASE_INSENSITIVE|OBJ_PERMANENT,NULL,NULL);
         (VOID)ExCreateCallback(&a->DisplayPowerCb,&cbOa,TRUE,TRUE);
     }
-    *context=a;return STATUS_SUCCESS;
+    *context=a;return LoadMark(7,STATUS_SUCCESS);
 }
 static VOID StopWorker(A830_ADAPTER *a) {
     InterlockedIncrement(&a->Generation);A830SetFailure(a,STATUS_DEVICE_NOT_READY);
@@ -110,6 +132,7 @@ NTSTATUS A830AdapterStop(PVOID context) {
 }
 static VOID WriteStartDiag(ULONG stage, NTSTATUS status, const A830_ADAPTER *a, ULONG regLen) {
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    (VOID)LoadMark(10+stage,status);
     ULONG d[8] = {
         stage, (ULONG)status,
         a ? a->DisplayInfo.Width : 0,
@@ -129,6 +152,7 @@ static VOID WriteStartDiag(ULONG stage, NTSTATUS status, const A830_ADAPTER *a, 
     }
 }
 static NTSTATUS Start(PVOID context,PDXGK_START_INFO start,PDXGKRNL_INTERFACE dxgk,PULONG sources,PULONG children) {
+    (VOID)LoadMark(8,STATUS_PENDING);
     UNREFERENCED_PARAMETER(start);
     A830_ADAPTER *a=context;a->Dxgk=*dxgk;*sources=0;*children=0;
     A830SetFailure(a,0);
@@ -398,6 +422,7 @@ static NTSTATUS APIENTRY Present(HANDLE context,DXGKARG_PRESENT *p) {
     RtlZeroMemory(dma,sizeof(*dma));
     dma->Operation=p->Flags.ColorFill?13u:12u;
     dma->Source=src;dma->Destination=dst;
+    if(ctx && ctx->Adapter && dst && dst->ExternalPrimary)InterlockedIncrement(&ctx->Adapter->R13Blt);
     dma->Value=p->Color;dma->Offset=p->Flags.Value;
     dma->SrcSegment=srcSeg;dma->DstSegment=dstSeg;
     dma->SrcPhysical=srcPhys;dma->DstPhysical=dstPhys;
@@ -563,6 +588,7 @@ static NTSTATUS APIENTRY Open(HANDLE device,const DXGKARG_OPENALLOCATION *p) {
         } else allocation=d->Adapter->Dxgk.DxgkCbGetHandleData(&data);
         if(!allocation)return STATUS_INVALID_HANDLE;
         p->pOpenAllocation[i].hDeviceSpecificAllocation=allocation;
+        if(((A830_ALLOCATION *)allocation)->ExternalPrimary)InterlockedIncrement(&d->Adapter->R13Open);
     }
     return STATUS_SUCCESS;
 }
@@ -573,6 +599,17 @@ static NTSTATUS APIENTRY Describe(HANDLE adapter,DXGKARG_DESCRIBEALLOCATION *p) 
     A830_ALLOCATION *a=p->hAllocation;
     p->Width=a->Resource.Width;p->Height=a->Resource.Height;p->Format=a->Resource.Format;
     p->MultisampleMethod.NumSamples=1;p->MultisampleMethod.NumQualityLevels=0;
+    if(a->ExternalPrimary) {
+        A830_ADAPTER *ad=adapter;
+        p->RefreshRate=a->ExternalRate;
+        InterlockedIncrement(&ad->R13Desc);
+        InterlockedExchange(&ad->R13Num,(LONG)p->RefreshRate.Numerator);
+        InterlockedExchange(&ad->R13Den,(LONG)p->RefreshRate.Denominator);
+        p->PrivateDriverFormatAttribute=0;
+        if(p->Flags.CheckDisplayMode)InterlockedIncrement(&ad->R13Check);
+        else p->Rotation=a->Resource.Rotation?(D3DDDI_ROTATION)a->Resource.Rotation:D3DDDI_ROTATION_IDENTITY;
+        return STATUS_SUCCESS;
+    }
     p->RefreshRate=A830Signal(adapter).VSyncFreq;
     p->Rotation=a->Resource.Rotation?(D3DDDI_ROTATION)a->Resource.Rotation:D3DDDI_ROTATION_IDENTITY;
     p->PrivateDriverFormatAttribute=0;p->Flags.Value=0;
@@ -757,7 +794,8 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT object,PUNICODE_STRING path) {
     d.DxgkDdiQueryDependentEngineGroup=EngineGroup;d.DxgkDdiQueryEngineStatus=EngineStatus;d.DxgkDdiResetEngine=ResetEngine;
     A830DisplayDdi(&d);
 
-    NTSTATUS status=DxgkInitialize(object,path,&d);
-    if(NT_SUCCESS(status))status=A830BridgeInitialize(object);
-    return status;
+    (VOID)LoadMark(1,STATUS_PENDING);
+    NTSTATUS status=LoadMark(2,DxgkInitialize(object,path,&d));
+    if(!NT_SUCCESS(status))return status;
+    return LoadMark(3,A830BridgeInitialize(object));
 }

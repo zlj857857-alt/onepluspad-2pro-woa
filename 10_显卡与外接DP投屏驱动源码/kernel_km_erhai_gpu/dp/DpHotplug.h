@@ -39,6 +39,8 @@ class DpHotplug {
   const DpExternalModes &modes() const { return modes_; }
   size_t mode() const { return mode_; }   // the one streaming, an index of modes()
   const EdidInfo &edid() const { return edid_; }
+  const DpReceiverCaps &receiver() const { return caps_; }
+  unsigned attempts() const { return attempts_; }
   const uint8_t *rawEdid() const { return rawEdid_; }
   size_t rawEdidLength() const { return rawEdidLength_; }
   // What the sink said after the last pulse, DPCD 0x200 on.
@@ -80,6 +82,7 @@ class DpHotplug {
   uint8_t rawEdid_[kEdidMaxBytes]{};
   size_t rawEdidLength_ = 0;
   DpReceiverCaps caps_{};
+  unsigned attempts_ = 0;
   uint8_t sinkStatus_[kDpSinkStatusBytes]{};
 
   template <typename Io>
@@ -92,6 +95,7 @@ class DpHotplug {
     edid_ = {};
     rawEdidLength_ = 0;
     caps_ = {};
+    attempts_ = 0;
     for (uint8_t &byte : sinkStatus_) byte = 0;
     status_ = DpHotplugStatus::Disconnected;
     pinLanes_ = 0;
@@ -166,6 +170,7 @@ class DpHotplug {
     DpReceiverCaps caps;
     DpAuxStatus aux;
     if (!dp_train_detail::readReceiverCaps(io, caps, aux)) return DpHotplugStatus::TrainFailed;
+    caps_ = caps;
     if (caps.hasSinkCount()) {
       uint8_t count = 0;
       if (io.auxRead(kDpSinkCount, &count, 1) != DpAuxStatus::Ack) return DpHotplugStatus::TrainFailed;
@@ -178,6 +183,7 @@ class DpHotplug {
     const DpHotplugStatus read = readDisplay(io, edid, rawBytes, &rawLength);
     if (read != DpHotplugStatus::Active) return read;
     const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps);
+    attempts_ = training.attempts;
     if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
 
     const DpExternalModes modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);

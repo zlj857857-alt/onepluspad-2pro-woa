@@ -510,6 +510,9 @@ static BOOLEAN A830NotifyExtVsync(PVOID context) {
     DXGK_INTERRUPT_TYPE type=(DXGK_INTERRUPT_TYPE)ReadAcquire(&a->VsyncNotificationType);
     ULONGLONG addr=(ULONGLONG)ReadAcquire64((volatile LONG64 *)&a->ExtScanoutAddress);
     ULONGLONG pid=(ULONGLONG)ReadAcquire64((volatile LONG64 *)&a->ExtScanoutPresentId);
+    InterlockedIncrement(&a->R7Vsync);
+    InterlockedExchange(&a->R7Type,(LONG)type);
+    InterlockedExchange(&a->R7Reported,(LONG)pid);
     A830BuildVsyncNotification(type,addr,pid,&notification,&legacy,&modern);
     if(type==DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2)
         notification.CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId=1;
@@ -961,8 +964,51 @@ static ULONGLONG VsyncPeriod(A830_ADAPTER *a) {
     ULONG rate=A830RefreshRate(a);if(!rate)rate=119;
     return (10000000ULL+rate/2)/rate;
 }
+/* Worker-owned. Keep fractional 100 ns ticks without shifting system uptime.
+   A new stream, even at the same frequency, starts a fresh deadline. */
+typedef struct {
+    ULONGLONG Clock,Deadline;
+    ULONG Fraction;
+} EXT_CADENCE;
+typedef struct { A830_ADAPTER *Adapter;ULONGLONG Clock; } EXT_TICK;
+static BOOLEAN ExtTickSync(PVOID context) {
+    EXT_TICK *t=context;
+    A830_ADAPTER *a=t->Adapter;
+    /* Stop/start and publishing a new clock share this synchronization
+       domain. A pending timer from the previous stream cannot report it. */
+    if((ULONGLONG)ReadAcquire64(&a->ExtClock)!=t->Clock || !a->VsyncEnabled ||
+       !ReadAcquire(&a->ExtPathActive) || !A830DpuExtIsRunning(a))return FALSE;
+    return A830NotifyExtVsync(a);
+}
+static ULONGLONG ExtNow(VOID) {
+    ULONGLONG stamp;
+    return KeQueryInterruptTimePrecise(&stamp);
+}
+static BOOLEAN ExtDue(EXT_CADENCE *c,ULONGLONG clock,ULONGLONG now,ULONG *skipped) {
+    ULONG p=(ULONG)clock;
+    *skipped=0;
+    if(p<4096u){c->Clock=0;c->Deadline=0;return FALSE;}
+    if(clock!=c->Clock) {
+        c->Clock=clock;c->Deadline=now+(p>>12);c->Fraction=p&4095u;
+        return FALSE;
+    }
+    if(now<c->Deadline)return FALSE;
+    ULONGLONG late=now-c->Deadline;
+    if(late>10000000ULL) {
+        *skipped=(ULONG)min(late/(p>>12),0x7fffffffULL);
+        c->Deadline=now+(p>>12);c->Fraction=p&4095u;
+    } else {
+        /* Advance directly to the first tick strictly after now. */
+        ULONGLONG n=(((late+1)*4096-1-c->Fraction)/p)+1;
+        ULONGLONG step=n*p+c->Fraction;
+        c->Deadline+=step>>12;c->Fraction=(ULONG)(step&4095u);
+        *skipped=(ULONG)(n-1);
+    }
+    return TRUE;
+}
 VOID A830Worker(PVOID context) {
     A830_ADAPTER *a=context;
+    EXT_CADENCE ext={0};
     PEX_TIMER inflightTimer=ExAllocateTimer(NULL,NULL,EX_TIMER_HIGH_RESOLUTION);
     ULONGLONG nextVsync=KeQueryInterruptTime();
     if(!A830DpuEnabled(a))nextVsync+=VsyncPeriod(a);
@@ -981,13 +1027,12 @@ VOID A830Worker(PVOID context) {
         /* 外接 DisplayPort Target 1 活跃时，将下一次外接 VSync 纳入唤醒截止时间，防止仅第二屏或扩展屏静态时 VSync 永久停摆 */
         BOOLEAN extActive=a->VsyncEnabled && ReadAcquire(&a->ExtPathActive) && A830DpuExtIsRunning(a);
         if(extActive && !a->Stopping && !a->Failed) {
-            ULONGLONG now=KeQueryInterruptTime();
-            ULONG extHz=A830DpuExtRefreshHz(a);
-            ULONGLONG extPeriod=10000000ULL/(extHz?extHz:60u);
-            if(!a->NextExtVsync)a->NextExtVsync=now+extPeriod;
-            LONGLONG extDue=a->NextExtVsync>now?-(LONGLONG)(a->NextExtVsync-now):0;
-            if(!wait || extDue>timeout.QuadPart){timeout.QuadPart=extDue;wait=&timeout;}
-        }
+            ULONGLONG now=ExtNow(),clock=(ULONGLONG)ReadAcquire64(&a->ExtClock);
+            ULONG ignored;
+            if(clock!=ext.Clock)ExtDue(&ext,clock,now,&ignored);
+            LONGLONG extDue=ext.Deadline>now?-(LONGLONG)(ext.Deadline-now):0;
+            if(ext.Clock && (!wait || extDue>timeout.QuadPart)){timeout.QuadPart=extDue;wait=&timeout;}
+        } else ext.Clock=0;
         /* 若存在在途硬件任务或未消费 IRQ 记录：正常态启用 1ms 高分辨率兜底（硬中断正常到来即秒取消，零额外开销；偶发竞态丢中断 1ms 内自愈不掉帧）；连续漏硬中断切换 0.5ms；外接屏活跃也走高分辨率定时器确保 60/120Hz 节拍精准 */
         BOOLEAN hasInflight=FALSE;
         {
@@ -1072,16 +1117,16 @@ VOID A830Worker(PVOID context) {
             InterlockedIncrement64(&a->StatTickCount);
         }
         /* 外接 DisplayPort Target 1 独立 VSync 通知节奏 */
-        if(a->VsyncEnabled && ReadAcquire(&a->ExtPathActive) && A830DpuExtIsRunning(a)) {
-            ULONG extHz=A830DpuExtRefreshHz(a);
-            ULONGLONG extPeriod=10000000ULL/(extHz?extHz:60u);
-            if(!a->NextExtVsync || now>=a->NextExtVsync) {
-                a->NextExtVsync=(!a->NextExtVsync || (now-a->NextExtVsync)>extPeriod*4ULL)?(now+extPeriod):(a->NextExtVsync+extPeriod);
+        if(!a->Failed && a->VsyncEnabled && ReadAcquire(&a->ExtPathActive) && A830DpuExtIsRunning(a)) {
+            ULONG skipped;
+            if(ExtDue(&ext,(ULONGLONG)ReadAcquire64(&a->ExtClock),ExtNow(),&skipped)) {
+                if(skipped)InterlockedExchangeAdd(&a->ExtMissed,(LONG)skipped);
                 BOOLEAN extRes=FALSE;
-                (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,A830NotifyExtVsync,a,0,&extRes);
+                EXT_TICK pending={a,ext.Clock};
+                (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,ExtTickSync,&pending,0,&extRes);
             }
         } else {
-            a->NextExtVsync=0;
+            ext.Clock=0;
         }
         if(QcomGpuScanoutEnabled(a))QcomGpuScanoutPump(a);
         if(tick) {
@@ -1096,6 +1141,12 @@ VOID A830Worker(PVOID context) {
         InterlockedExchange(&a->WorkerBusy,1);
         for(;;) {
             if(a->Failed || a->Stopping)break;
+            /* Long runs of successful hardware jobs also go through this
+               point. Service a due display tick without losing the queue wake. */
+            if(ext.Clock && a->VsyncEnabled && ExtNow()>=ext.Deadline) {
+                A830WakeDisplay(a);
+                break;
+            }
             if(a->PreemptPending && !IsListEmpty(&a->Inflight))break;
             ULONG node,preemption;
             while(TakePreemption(a,&node,&preemption)) {

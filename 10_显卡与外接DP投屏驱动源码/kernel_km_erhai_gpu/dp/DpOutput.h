@@ -38,6 +38,7 @@ class DpOutput {
   DpHotplugStatus status() const { return status_; }
   DpLink link() const { return test ? kTestLink : hotplug_.link(); }
   const DpSource<Host> &source() const { return source_; }
+  const DpHotplug *diagnosticSink() const { return test ? nullptr : &hotplug_; }
   const Sm8750DpDisplay &display() const { return shown_; }
   Sm8750DpSound sound() const { return sound_; }
   const uint8_t (&sinkStatus() const)[kDpSinkStatusBytes] { return hotplug_.sinkStatus(); }

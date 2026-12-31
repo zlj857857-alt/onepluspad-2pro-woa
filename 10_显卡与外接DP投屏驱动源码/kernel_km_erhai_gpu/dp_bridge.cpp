@@ -16,6 +16,11 @@ inline void *operator new(size_t, void *p) noexcept { return p; }
 extern "C" {
 NTSTATUS A830DpPowerRail(PVOID adapter, BOOLEAN on);
 BOOLEAN  A830DpuEnabled(PVOID adapter);
+void A830R5Route(PVOID adapter, ULONG *v);
+void A830R5Copy(ULONG *v);
+void A830ExtSample(PVOID adapter,BOOLEAN powered,ULONGLONG *v);
+ULONG A830R4Check(void);
+ULONG A830R4Latches(void);
 }
 
 namespace {
@@ -507,6 +512,7 @@ static void WriteDpDiag(WinDpContext *ctx) {
     KIRQL irql;
     KeAcquireSpinLock(&ctx->lock, &irql);
     u = ctx->usbc;
+    const bool active = ctx->clientActive, awake = ctx->systemAwake;
     sn = ctx->snap;
     KeReleaseSpinLock(&ctx->lock, irql);
 
@@ -519,15 +525,26 @@ static void WriteDpDiag(WinDpContext *ctx) {
         curW = m.Width; curH = m.Height; curHz = (m.Refresh16_16 + 32768u) >> 16;
     }
 
-    WCHAR buf[320];
+    ULONG v[64] = {};
+    ULONGLONG q[14] = {};
+    A830ExtSample(ctx->adapter,awake && active && u.Hpd && ctx->host.railHeld &&
+        ctx->host.hold() && sn.Streaming && ctx->output.status()==DpHotplugStatus::Active,q);
+    A830R5Route(ctx->adapter,v); A830R5Copy(v+8);
+    const ULONG latches=A830R4Latches();
+    WCHAR buf[1536];
     RtlStringCchPrintfW(buf, RTL_NUMBER_OF(buf),
-        L"en=%u lanes=%u ori=%u hpd=%u mux=%u pin=%u auxSw=%u plugs=%u irqs=%u | st=%S conn=%u modes=%u cur=%ux%u@%uHz link=%ukHzx%u aux=%u/%u(0x%X/0x%X) fail=%S name=%S",
+        L"en=%u lanes=%u ori=%u hpd=%u mux=%u pin=%u auxSw=%u plugs=%u irqs=%u | st=%S conn=%u modes=%u cur=%ux%u@%uHz link=%ukHzx%u aux=%u/%u(0x%X/0x%X) fail=%S name=%S R15 active=%u awake=%u dpu=%u rail=%u check=%u latch=%u path=%u src=%u seen=%u,%u early=%u invalid=%u queue=%u err=%u take=%u nomap=%u copied=%u starts=%u run=%u vs=%u type=%u addr1=%u mpo1=%u blank=%u badctx=%u vis=%u ack=%u pid=%u std1=%u bo=%u primary=%u stage=%u boFail=%u last=%X peakUs=%u slow=%u caps1=%u query=%u,%u null1=%u yes1=%u noAlloc1=%u noPost1=%u noRot1=%u noSize1=%u rect1=%ux%u:%ux%u pair=%u pairOk=%u modeOk=%u orphan=%u stale=%u pitch1=%u new1=%u sys1=%u open1=%u esc1=%u imp1=%u desc1=%u check1=%u drop1=%u hz1=%u/%u fallback1=%u unknown1=%u wrong0=%u fmt1=%u size0=%u blt1=%u",
         ctx->enabled ? 1u : 0u, (unsigned)u.Lanes, (unsigned)u.Orientation, (unsigned)u.Hpd,
         (unsigned)u.Mux, (unsigned)u.Pin, (unsigned)u.AuxRouted, u.Plugs, u.Irqs,
         stStr, sn.Connected ? 1u : 0u, sn.ModeCount, curW, curH, curHz,
         lk.rateKhz, lk.lanes, ctx->output.source().auxTransfers, ctx->output.source().auxErrors,
         ctx->output.source().auxFault.address, ctx->output.source().auxFault.interrupts,
-        failStr, sn.Name[0] ? sn.Name : "-");
+        failStr, sn.Name[0] ? sn.Name : "-", active ? 1u : 0u, awake ? 1u : 0u,
+        ctx->host.hold() ? 1u : 0u, ctx->host.railHeld ? 1u : 0u, A830R4Check(), latches,
+        v[0],v[1],v[2],v[3],v[4],v[5],v[6],v[7],v[8],v[9],v[10],v[11],A830DpuExtIsRunning(ctx->adapter)?1u:0u,
+        v[12],v[13],v[14],v[15],v[16],v[17],v[18],v[19],v[20],v[21],v[22],v[23],v[24],v[25],v[26],v[27],v[28],
+        v[29],v[30],v[31],v[32],v[33],v[34],v[35],v[36],v[37],v[38],v[39],v[40],v[41],v[42],v[43],v[44],v[45],v[46],v[47],
+        v[48],v[49],v[50],v[51],v[52],v[53],v[54],v[55],v[56],v[57],v[58],v[59],v[60],v[61],v[62],v[63]);
 
     UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\qcom_gpu");
     OBJECT_ATTRIBUTES oa;
@@ -539,6 +556,47 @@ static void WriteDpDiag(WinDpContext *ctx) {
         if (NT_SUCCESS(RtlStringCchLengthW(buf, RTL_NUMBER_OF(buf), &chars))) {
             ZwSetValueKey(hKey, &name, 0, REG_SZ, buf, (ULONG)((chars + 1) * sizeof(WCHAR)));
         }
+        // Reuse the existing stack buffer. This is a DP worker snapshot,
+        // never a per-frame registry write or a hotplug callback.
+        const auto *sink=ctx->output.diagnosticSink();
+        const auto &m=sn.Modes[sn.CurrentMode<sn.ModeCount?sn.CurrentMode:0];
+        RtlStringCchPrintfW(buf,RTL_NUMBER_OF(buf),
+            L"ok=%u gen=%u t100=%I64u hw=%u line=%u vs=%u submit=%u latch=%u replace=%u direct=%u bulk=%u cached=%u over=%u ops=%u peakCopyUs=%u skip=%u copy100=%I64u wait100=%I64u periodQ12=%u pixelK=%u total=%ux%u sink=%ukHzx%u attempts=%u budgetK=%u limitK=%u permille=%u edid=",
+            q[0]?1u:0u,v[11],q[0],(ULONG)q[1],(ULONG)q[2],v[12],v[3],latches,
+            (ULONG)q[3],(ULONG)q[4],(ULONG)q[5],(ULONG)q[6],(ULONG)q[7],(ULONG)q[8],(ULONG)q[9],
+            (ULONG)q[10],q[11],q[12],(ULONG)q[13],m.PixelKhz,m.Width+m.Hfp+m.Hsync+m.Hbp,
+            m.Height+m.Vfp+m.Vsync+m.Vbp,sink?sink->receiver().maxRateKhz:0u,
+            sink?sink->receiver().maxLanes:0u,sink?sink->attempts():0u,lk.rateKhz*lk.lanes/3u,
+            lk.rateKhz*lk.lanes/3u<kDpMaxPixelKhz?lk.rateKhz*lk.lanes/3u:kDpMaxPixelKhz,
+            lk.rateKhz && lk.lanes?(ULONG)(3000ULL*m.PixelKhz/(lk.rateKhz*lk.lanes)):0u);
+        if(sink) {
+            const auto &ed=sink->edid();
+            for(size_t i=0;i<ed.candidateCount();i++) {
+                const auto mode=ed.candidate(i);
+                const auto &t=mode.timing;
+                if(!NT_SUCCESS(RtlStringCchLengthW(buf,RTL_NUMBER_OF(buf),&chars)))break;
+                if(chars+64>=RTL_NUMBER_OF(buf)) {
+                    if(chars+5<RTL_NUMBER_OF(buf))RtlStringCchPrintfW(buf+chars,RTL_NUMBER_OF(buf)-chars,L"...");
+                    break;
+                }
+                bool listed=false;
+                for(ULONG j=0;j<sn.ModeCount;j++) {
+                    const auto &b=sn.Modes[j];
+                    if(b.Width==t.hActive && b.Height==t.vActive && b.PixelKhz==t.pixelKhz &&
+                       b.Hfp+b.Hbp+b.Hsync==t.hBlank && b.Vfp+b.Vbp+b.Vsync==t.vBlank)listed=true;
+                }
+                ULONG total=(t.hActive+(ULONG)t.hBlank)*(t.vActive+(ULONG)t.vBlank);
+                ULONG hz=total?(ULONG)((1000ULL*t.pixelKhz+total/2)/total):0u;
+                RtlStringCchPrintfW(buf+chars,RTL_NUMBER_OF(buf)-chars,L"%ux%u@%u:%u:%s,",
+                    (ULONG)t.hActive,(ULONG)t.vActive,hz,t.pixelKhz,!mode.rgb?L"nonRGB":
+                    !validDpTiming(t) || t.interlaced || !t.separateSync?L"timing":
+                    t.hActive<640 || t.hActive>3840 || t.vActive<400 || t.vActive>2400?L"size":
+                    t.pixelKhz>kDpMaxPixelKhz?L"clock":!edidModeFits(t,lk)?L"bandwidth":listed?L"listed":L"filtered");
+            }
+        }
+        UNICODE_STRING refresh=RTL_CONSTANT_STRING(L"ErhaiDpRefresh");
+        if(NT_SUCCESS(RtlStringCchLengthW(buf,RTL_NUMBER_OF(buf),&chars)))
+            ZwSetValueKey(hKey,&refresh,0,REG_SZ,buf,(ULONG)((chars+1)*sizeof(WCHAR)));
         ZwClose(hKey);
     }
 }
@@ -576,7 +634,13 @@ static VOID DpWorkerThread(PVOID startContext) {
         d.port.awake       = ctx->systemAwake;
         d.port.plugs       = ctx->usbc.Plugs;
         d.port.irqs        = ctx->usbc.Irqs;
-        d.client           = ctx->enabled && ctx->clientActive;
+        // A primary-only VidPn is not an absent WDDM client. Allow discovery
+        // on a new routed HPD; reconcile() resets 'on' only on a port change.
+        const bool discover = !ctx->output.test && !ctx->snap.Connected &&
+            d.port.awake && d.port.hpd && ctx->usbc.Svid == 0xff01 &&
+            (d.port.lanes == 2 || d.port.lanes == 4) && d.port.orientation <= 1 &&
+            ctx->usbc.AuxRouted == d.port.orientation + 1u;
+        d.client           = ctx->enabled && (ctx->clientActive || discover);
         d.on               = ctx->clientActive;
         d.mode             = ctx->desiredMode;
         KeReleaseSpinLock(&ctx->lock, irql);
@@ -588,7 +652,7 @@ static VOID DpWorkerThread(PVOID startContext) {
 
         if (InterlockedCompareExchange(&ctx->seq, 0, 0) != curSeq) continue;
         LARGE_INTEGER timeout;
-        timeout.QuadPart = -50000000LL; /* 5s 低频兜底，无 HPD 时近乎 0 唤醒 */
+        timeout.QuadPart = d.on && d.port.hpd ? -10000000LL : -50000000LL; /* 1s active / 5s idle */
         KeWaitForSingleObject(&ctx->wakeEvent, Executive, KernelMode, FALSE, &timeout);
     }
 
@@ -717,30 +781,26 @@ VOID A830DpSetActive(PVOID adapter, BOOLEAN active) {
     }
 }
 
-VOID A830DpSelectMode(PVOID adapter, ULONG width, ULONG height, ULONG hz) {
-    UNREFERENCED_PARAMETER(adapter);
+BOOLEAN A830DpSelectMode(PVOID adapter, const A830_DP_MODE *mode) {
     WinDpContext *ctx = gDp;
-    if (!ctx || !width || !height) return;
+    if (!ctx || ctx->adapter!=adapter || !mode) return FALSE;
     KIRQL irql;
     KeAcquireSpinLock(&ctx->lock, &irql);
     bool found = false;
-    ULONG bestDiff = 0xFFFFFFFFu;
     Sm8750DpuTiming chosen = {};
-    for (ULONG i = 0; i < ctx->snap.ModeCount; ++i) {
+    for (ULONG i = 0; ctx->snap.Connected && i < ctx->snap.ModeCount; ++i) {
         const auto &m = ctx->snap.Modes[i];
-        ULONG mhz = (m.Refresh16_16 + 32768u) >> 16;
-        if (m.Width != width || m.Height != height) continue;
-        ULONG diff = hz ? ((mhz >= hz) ? (mhz - hz) : (hz - mhz)) : 0u;
-        if (hz && diff > 2u) continue;
-        if (!found || diff < bestDiff) {
+        if (m.Width==mode->Width && m.Height==mode->Height && m.PixelKhz==mode->PixelKhz &&
+            m.Hfp==mode->Hfp && m.Hsync==mode->Hsync && m.Hbp==mode->Hbp &&
+            m.Vfp==mode->Vfp && m.Vsync==mode->Vsync && m.Vbp==mode->Vbp &&
+            m.HsyncLow==mode->HsyncLow && m.VsyncLow==mode->VsyncLow) {
             chosen.width = m.Width; chosen.hfp = m.Hfp; chosen.hsync = m.Hsync; chosen.hbp = m.Hbp;
             chosen.height = m.Height; chosen.vfp = m.Vfp; chosen.vsync = m.Vsync; chosen.vbp = m.Vbp;
             chosen.pixelKhz = m.PixelKhz;
             chosen.hsyncLow = m.HsyncLow != FALSE;
             chosen.vsyncLow = m.VsyncLow != FALSE;
-            bestDiff = diff;
             found = true;
-            if (diff == 0u) break;
+            break;
         }
     }
     bool changed = found && !(ctx->desiredMode == chosen);
@@ -750,6 +810,7 @@ VOID A830DpSelectMode(PVOID adapter, ULONG width, ULONG height, ULONG hz) {
         InterlockedIncrement(&ctx->seq);
         KeSetEvent(&ctx->wakeEvent, IO_NO_INCREMENT, FALSE);
     }
+    return found ? TRUE : FALSE;
 }
 
 VOID A830DpSetSystemAwake(PVOID adapter, BOOLEAN awake) {

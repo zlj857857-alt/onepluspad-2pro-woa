@@ -2138,6 +2138,8 @@ abort_off:
 
 typedef struct _DPU_EXT_COPY_REQ {
     BOOLEAN          Valid;
+    ULONGLONG        Queued;
+    ULONGLONG        Epoch;
     A830_ALLOCATION *Allocation;
     ULONGLONG        SegOffset;
     ULONG            SrcPitch, SrcWidth, SrcHeight, Format;
@@ -2146,6 +2148,9 @@ typedef struct _DPU_EXT_COPY_REQ {
 
 typedef struct _DPU_EXT_STATE {
     BOOLEAN          Initialized;
+    /* Accessed only in the display interrupt serialization domain. A
+       direct flip invalidates older work, not a newer queued copy. */
+    ULONGLONG        Epoch;
     volatile LONG    Running;
     A830_ADAPTER    *Adapter;
     ULONG            Width, Height, Mixers, PartWidth, RefreshHz;
@@ -2165,6 +2170,16 @@ typedef struct _DPU_EXT_STATE {
 } DPU_EXT_STATE;
 
 static DPU_EXT_STATE g_DpuExt;
+static volatile LONG ExtLatches, ExtCheck;
+static volatile LONG ExtTake, ExtNoMap, ExtCopied, ExtStarts;
+static volatile LONG ExtReplace,ExtDirect,ExtBulk,ExtCached,ExtOver,ExtOps,ExtPeak;
+static volatile LONG64 ExtCopyTime,ExtQueueTime;
+void A830R5Copy(ULONG *v) {
+    v[0]=ReadAcquire(&ExtTake); v[1]=ReadAcquire(&ExtNoMap);
+    v[2]=ReadAcquire(&ExtCopied); v[3]=ReadAcquire(&ExtStarts);
+}
+ULONG A830R4Latches(void) {return (ULONG)ReadAcquire(&ExtLatches);}
+ULONG A830R4Check(void) {return (ULONG)ReadAcquire(&ExtCheck);}
 
 static VOID DpuExtWakeDpcFn(PKDPC dpc, PVOID ctx, PVOID a1, PVOID a2) {
     UNREFERENCED_PARAMETER(dpc); UNREFERENCED_PARAMETER(a1); UNREFERENCED_PARAMETER(a2);
@@ -2268,34 +2283,48 @@ static VOID DpuExtLatchAddress(A830_DPU *d, ULONGLONG phys, ULONG stride, ULONG 
     }
     KeMemoryBarrier();
     Write(d, EXT_CTL_BASE + CTL_FLUSH, pipeFlush);
+    InterlockedIncrement(&ExtLatches);
     KeMemoryBarrier();
 }
 
 typedef struct _DPU_EXT_SYNC_ARG {
     A830_ADAPTER *Adapter;
-    ULONG         Op; /* 1=publish start, 2=mark stop & drain pending, 3=take copy req, 4=latch staged */
+    ULONG         Op; /* 1=start, 2=stop, 3=take copy, 4=latch staged, 5=latch direct */
     ULONG         Width, Height, Mixers, PartWidth, RefreshHz, Format;
     ULONGLONG     Phys, WddmAddr, PresentId;
     ULONG         Stride, StageIdx;
+    ULONG         PeriodQ12,Frame,Line;
+    ULONGLONG     SampleTime;
     DPU_EXT_COPY_REQ Req;
     BOOLEAN       WasRunning;
+    NTSTATUS      FlipStatus;
 } DPU_EXT_SYNC_ARG;
 
 static BOOLEAN DpuExtSyncAccess(PVOID context) {
     DPU_EXT_SYNC_ARG *arg = (DPU_EXT_SYNC_ARG *)context;
     A830_ADAPTER *a = arg->Adapter;
     if (arg->Op == 1u) {
+        ++g_DpuExt.Epoch;
+        if(g_DpuExt.PendingCopy.Valid && g_DpuExt.PendingCopy.Allocation)
+            InterlockedDecrement(&g_DpuExt.PendingCopy.Allocation->ScanoutReferences);
         g_DpuExt.Adapter   = a;
         g_DpuExt.Width     = arg->Width;
         g_DpuExt.Height    = arg->Height;
         g_DpuExt.Mixers    = arg->Mixers;
         g_DpuExt.PartWidth = arg->PartWidth;
         g_DpuExt.RefreshHz = arg->RefreshHz;
+        InterlockedExchange64(&a->ExtClock,(LONG64)(((ULONGLONG)(ULONG)ReadAcquire(&ExtStarts)<<32)|arg->PeriodQ12));
+        InterlockedExchange(&ExtPeak,0);
         g_DpuExt.HasFrame  = FALSE;
         RtlZeroMemory(&g_DpuExt.PendingCopy, sizeof(g_DpuExt.PendingCopy));
+        /* New stream starts on a constant layer, not the previous desktop. */
+        InterlockedExchange64((volatile LONG64 *)&a->ExtScanoutAddress,0);
+        InterlockedExchange64((volatile LONG64 *)&a->ExtScanoutPresentId,0);
+        InterlockedExchange(&a->R7Initial,1);
         InterlockedExchange(&g_DpuExt.Running, 1);
     } else if (arg->Op == 2u) {
         arg->WasRunning = (InterlockedExchange(&g_DpuExt.Running, 0) != 0);
+        if(a)InterlockedExchange64(&a->ExtClock,0);
         arg->Mixers = g_DpuExt.Mixers ? g_DpuExt.Mixers : 1u;
         g_DpuExt.HasFrame = FALSE;
         if (g_DpuExt.PendingCopy.Valid) {
@@ -2304,15 +2333,45 @@ static BOOLEAN DpuExtSyncAccess(PVOID context) {
             }
             RtlZeroMemory(&g_DpuExt.PendingCopy, sizeof(g_DpuExt.PendingCopy));
         }
+    } else if (arg->Op == 6u) {
+        /* Called only by the DP owner while the rail is held. */
+        A830_DPU *d=a->Dpu;
+        if(g_DpuExt.Adapter==a && ReadAcquire(&g_DpuExt.Running) &&
+           d && d->Enabled && d->Registers && (Read(d,EXT_INTF_BASE+INTF_EN)&1u)) {
+            arg->Frame=Read(d,EXT_INTF_BASE+INTF_FRAME_COUNT);
+            arg->SampleTime=PreciseTime();
+            arg->Line=Read(d,EXT_INTF_BASE+INTF_LINE_COUNT);
+        }
     } else if (arg->Op == 3u) {
         arg->Req = g_DpuExt.PendingCopy;
         RtlZeroMemory(&g_DpuExt.PendingCopy, sizeof(g_DpuExt.PendingCopy));
-    } else if (arg->Op == 4u) {
+    } else if (arg->Op == 4u || arg->Op == 5u) {
         A830_DPU *d = (a && a->Dpu) ? (A830_DPU *)a->Dpu : NULL;
-        if (ReadAcquire(&g_DpuExt.Running) && d && d->Enabled && d->Registers) {
-            g_DpuExt.StageIndex = arg->StageIdx;
+        if(arg->Op==4u && (arg->Req.Epoch!=g_DpuExt.Epoch || g_DpuExt.Adapter!=a)) {
+            if(a)InterlockedIncrement(&a->R12Stale);
+            return TRUE;
+        }
+        if (ReadAcquire(&g_DpuExt.Running) && d && d->Enabled && d->Registers && g_DpuExt.Adapter==a) {
+            if(arg->Op==5u) {
+                if(arg->Width!=g_DpuExt.Width || arg->Height!=g_DpuExt.Height) {
+                    arg->FlipStatus=STATUS_NOT_SUPPORTED;
+                    return TRUE;
+                }
+                ++g_DpuExt.Epoch;
+                InterlockedIncrement(&ExtDirect);
+                if(g_DpuExt.PendingCopy.Valid) {
+                    A830_ALLOCATION *old=g_DpuExt.PendingCopy.Allocation;
+                    RtlZeroMemory(&g_DpuExt.PendingCopy,sizeof(g_DpuExt.PendingCopy));
+                    if(old)InterlockedDecrement(&old->ScanoutReferences);
+                    InterlockedIncrement(&a->R12Stale);
+                }
+            } else {
+                g_DpuExt.StageIndex = arg->StageIdx;
+                InterlockedIncrement(&ExtCopied);
+            }
             DpuExtLatchAddress(d, arg->Phys, arg->Stride, arg->Format, g_DpuExt.Mixers);
             g_DpuExt.HasFrame = TRUE;
+            arg->FlipStatus=STATUS_SUCCESS;
             InterlockedExchange64((volatile LONG64 *)&a->ExtScanoutAddress, (LONG64)arg->WddmAddr);
             InterlockedExchange64((volatile LONG64 *)&a->ExtScanoutPresentId, (LONG64)arg->PresentId);
         }
@@ -2320,6 +2379,12 @@ static BOOLEAN DpuExtSyncAccess(PVOID context) {
     return TRUE;
 }
 
+/* Full-width totals, before any DPU pixel pairing. */
+static ULONG ExtPeriodQ12(ULONG ht,ULONG vt,ULONG khz) {
+    if(!khz || !ht || !vt || ht>65535u || vt>65535u)return 0;
+    ULONGLONG q=((ULONGLONG)ht*vt*10000ULL*4096ULL+khz/2u)/khz;
+    return q>=4096u && q<=MAXULONG ? (ULONG)q : 0;
+}
 static VOID DpuExtCopyThreadMain(PVOID startContext) {
     A830_ADAPTER *a = (A830_ADAPTER *)startContext;
     while (!InterlockedCompareExchange(&g_DpuExt.CopyStop, 0, 0)) {
@@ -2331,6 +2396,8 @@ static VOID DpuExtCopyThreadMain(PVOID startContext) {
             BOOLEAN syncRes = FALSE;
             if (!NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, DpuExtSyncAccess, &take, 0, &syncRes))) break;
             if (!take.Req.Valid) break;
+            ULONGLONG begin=PreciseTime();
+            InterlockedIncrement(&ExtTake);
 
             A830_ALLOCATION *alloc = take.Req.Allocation;
             PVOID srcCpu = NULL;
@@ -2350,9 +2417,11 @@ static VOID DpuExtCopyThreadMain(PVOID startContext) {
                 }
             }
 
+            if (!srcCpu) InterlockedIncrement(&ExtNoMap);
             if (srcCpu && g_DpuExt.StageCount >= 1u && g_DpuExt.StageCpu[0]) {
                 if (srcCached && alloc && alloc->Buffer.Mdl) {
                     KeFlushIoBuffers(alloc->Buffer.Mdl, TRUE, TRUE);
+                    InterlockedIncrement(&ExtCached);
                 }
                 ULONG idx = (g_DpuExt.StageCount >= 2u) ? (g_DpuExt.StageIndex ^ 1u) : 0u;
                 ULONG dstW = g_DpuExt.Width, dstH = g_DpuExt.Height, dstPitch = g_DpuExt.Stride;
@@ -2363,7 +2432,12 @@ static VOID DpuExtCopyThreadMain(PVOID startContext) {
 
                 if (srcW == dstW && srcH == dstH) {
                     ULONG rowBytes = dstW * 4u;
-                    for (ULONG y = 0; y < dstH; y++) {
+                    if(srcPitch==rowBytes && dstPitch==rowBytes &&
+                       (SIZE_T)dstPitch*dstH<=g_DpuExt.StageBytes &&
+                       (g_DpuExt.RefreshHz>75 || (ULONGLONG)dstW*dstH*g_DpuExt.RefreshHz>1920ULL*1080*75)) {
+                        RtlCopyMemory(dstBase,srcBase,(SIZE_T)rowBytes*dstH);
+                        InterlockedIncrement(&ExtBulk);
+                    } else for (ULONG y = 0; y < dstH; y++) {
                         RtlCopyMemory(dstBase + (SIZE_T)y * dstPitch, srcBase + (SIZE_T)y * srcPitch, rowBytes);
                     }
                 } else if (srcW && srcH) {
@@ -2382,6 +2456,7 @@ static VOID DpuExtCopyThreadMain(PVOID startContext) {
                 DPU_EXT_SYNC_ARG latch = {0};
                 latch.Adapter   = a;
                 latch.Op        = 4u;
+                latch.Req.Epoch = take.Req.Epoch;
                 latch.Phys      = dstPhys;
                 latch.Stride    = dstPitch;
                 latch.Format    = take.Req.Format;
@@ -2389,6 +2464,13 @@ static VOID DpuExtCopyThreadMain(PVOID startContext) {
                 latch.WddmAddr  = take.Req.WddmAddress;
                 latch.PresentId = take.Req.PresentId;
                 (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, DpuExtSyncAccess, &latch, 0, &syncRes);
+                ULONGLONG end=PreciseTime(),cost=end-begin;
+                ULONG period=(ULONG)ReadAcquire64(&a->ExtClock);
+                InterlockedExchangeAdd64(&ExtCopyTime,(LONG64)cost);
+                InterlockedExchangeAdd64(&ExtQueueTime,(LONG64)(begin-take.Req.Queued));
+                if(period && end-take.Req.Queued>(period>>12))InterlockedIncrement(&ExtOver);
+                if(cost/10u>(ULONG)ReadAcquire(&ExtPeak))InterlockedExchange(&ExtPeak,(LONG)(cost/10u));
+                InterlockedIncrement(&ExtOps);
             }
 
             if (alloc) {
@@ -2409,7 +2491,8 @@ NTSTATUS A830DpuExtStart(PVOID adapter, const A830_DP_MODE *mode) {
 
     ULONG htotal = mode->Width + mode->Hfp + mode->Hsync + mode->Hbp;
     ULONG vtotal = mode->Height + mode->Vfp + mode->Vsync + mode->Vbp;
-    if (!htotal || !vtotal) return STATUS_INVALID_PARAMETER;
+    ULONG period=ExtPeriodQ12(htotal,vtotal,mode->PixelKhz);
+    if (!period) return STATUS_INVALID_PARAMETER;
 
     /* 按上游 sm8750DpuMixers：宽度 <= 2560 且行频 <= 575MHz 用 1 个 LM，否则 2 个 LM 分屏 */
     ULONGLONG lineKhz = ((ULONGLONG)mode->PixelKhz * mode->Width / htotal) * 105ULL / 100ULL;
@@ -2419,7 +2502,18 @@ NTSTATUS A830DpuExtStart(PVOID adapter, const A830_DP_MODE *mode) {
     ULONG hz = (ULONG)(((ULONGLONG)mode->PixelKhz * 1000ULL + ((ULONGLONG)htotal * vtotal / 2ULL)) / ((ULONGLONG)htotal * vtotal));
     if (hz < 24u) hz = 60u;
 
-    (VOID)DpuExtEnsureStaging(mode->Width, mode->Height);
+    InterlockedIncrement(&ExtStarts);
+    InterlockedExchange(&ExtLatches, 0);
+    InterlockedExchange(&ExtCheck, 1);
+    // Resolve actual panel CTL addresses; diagnostic slot numbers are not hardware IDs.
+    if (!d->CtlCount || !d->PipeCount || (g_DpuDiag.Intfs & 1u) || (g_DpuDiag.Mixers & 0x30u)) return STATUS_DEVICE_BUSY;
+    for (ULONG i=0; i<d->CtlCount; ++i)
+        if (d->Ctls[i].Base == EXT_CTL_BASE) return STATUS_DEVICE_BUSY;
+    for (ULONG i=0; i<d->PipeCount; ++i)
+        if (d->Pipes[i].Base == EXT_DMA0_BASE || d->Pipes[i].Base == EXT_DMA1_BASE) return STATUS_DEVICE_BUSY;
+    InterlockedExchange(&ExtCheck, 2);
+    if (!DpuExtEnsureStaging(mode->Width, mode->Height)) return STATUS_INSUFFICIENT_RESOURCES;
+    InterlockedExchange(&ExtCheck, 3);
 
     /* 清空 LM4 / LM5 全部混合阶段 */
     for (ULONG m = 0; m < mixers; m++) {
@@ -2434,8 +2528,10 @@ NTSTATUS A830DpuExtStart(PVOID adapter, const A830_DP_MODE *mode) {
     for (ULONG i = 0; i < mixers; i++) {
         ULONG pipeBase = (i == 0) ? EXT_DMA0_BASE : EXT_DMA1_BASE;
         ULONG lmBase   = (i == 0) ? EXT_LM4_BASE  : EXT_LM5_BASE;
-        /* 初始纯黑（kSolidFill = 1<<22），待首个有效画面到达后切为真帧扫描 */
+        /* R5: 1080p60 初始暗绿，其余纯黑（kSolidFill = 1<<22），待首个有效画面到达后切为真帧扫描 */
         DpuExtProgramPipeCommon(d, pipeBase, 0x000236ffu | (1u << 22), 0x03020001u);
+        if (mode->Width==1920 && mode->Height==1080 && mode->PixelKhz==148500 && htotal==2200 && vtotal==1125)
+            Write(d, pipeBase + EXT_SSPP_CONST_COLOR, 0xff004000u);
         Write(d, pipeBase + EXT_SSPP_PIX_EXT0 + 8u, sizeReg);
         Write(d, pipeBase + EXT_SSPP_PIX_EXT1 + 8u, sizeReg);
         Write(d, pipeBase + EXT_SSPP_PIX_EXT2 + 8u, sizeReg);
@@ -2458,17 +2554,25 @@ NTSTATUS A830DpuExtStart(PVOID adapter, const A830_DP_MODE *mode) {
     /* TOP DP_PHY_INTF_SEL: INTF0 -> PHY0, INTF1 -> PHY1 */
     Write(d, EXT_TOP_DP_PHY_SEL, 1u | (2u << 3) | (1u << 6) | (2u << 9));
 
-    /* INTF0 时序引擎配置（1:1 对齐 DpuOutput.h timing()） */
+    /* INTF0 pixel pairs, matching Sm8750Dpu/DpuOutput.h timing() v1.1.0.
+       Refresh was computed above with the original, full-width total. */
+    const BOOLEAN wide = mode->Width == 1920 && mode->Height == 1080 && htotal == 2200 && vtotal == 1125 && mode->PixelKhz == 148500;
     ULONG left = mode->Hsync + mode->Hbp;
     ULONG above = mode->Vsync + mode->Vbp;
     ULONG across = ((left + mode->Width - 1u) << 16) | left;
+    if (wide) {
+        left = (htotal - mode->Width) / 2u;
+        htotal = left + mode->Width / 2u;
+        above = vtotal - mode->Height;
+        across = ((htotal - 1u) << 16) | left;
+    }
     ULONG first = above * htotal + left;
-    Write(d, EXT_INTF_BASE + 0x008u, (htotal << 16) | mode->Hsync);
+    Write(d, EXT_INTF_BASE + 0x008u, (htotal << 16) | (wide ? mode->Hsync / 2u : mode->Hsync));
     Write(d, EXT_INTF_BASE + 0x00cu, vtotal * htotal);
     Write(d, EXT_INTF_BASE + 0x014u, mode->Vsync * htotal);
     Write(d, EXT_INTF_BASE + 0x03cu, across);
     Write(d, EXT_INTF_BASE + 0x01cu, first);
-    Write(d, EXT_INTF_BASE + 0x024u, (vtotal - mode->Vfp) * htotal - 1u - mode->Hfp);
+    Write(d, EXT_INTF_BASE + 0x024u, wide ? vtotal * htotal - 1u : (vtotal - mode->Vfp) * htotal - 1u - mode->Hfp);
     Write(d, EXT_INTF_BASE + 0x040u, across);
     Write(d, EXT_INTF_BASE + 0x02cu, first);
     Write(d, EXT_INTF_BASE + 0x034u, first + mode->Height * htotal - 1u);
@@ -2478,11 +2582,11 @@ NTSTATUS A830DpuExtStart(PVOID adapter, const A830_DP_MODE *mode) {
     Write(d, EXT_INTF_BASE + 0x050u, ((mode->VsyncLow ? 1u : 0u) << 1) | (mode->HsyncLow ? 1u : 0u));
     Write(d, EXT_INTF_BASE + 0x0a8u, 3u);
     Write(d, EXT_INTF_BASE + 0x090u, 0x213fu);
-    Write(d, EXT_INTF_BASE + 0x060u, 1u << 4);
+    Write(d, EXT_INTF_BASE + 0x060u, (1u << 4) | (wide ? 1u : 0u));
     Write(d, EXT_INTF_BASE + 0x064u, across);
     Write(d, EXT_INTF_BASE + 0x068u, 0u);
     ULONG missing = (above < 24u) ? (24u - above) : 0u;
-    ULONG early = (missing < mode->Vfp) ? missing : mode->Vfp;
+    ULONG early = wide ? 0u : ((missing < mode->Vfp) ? missing : mode->Vfp);
     if (early) Write(d, EXT_INTF_BASE + 0x170u, (vtotal - early) * htotal + 1u);
     ULONG cfg = (Read(d, EXT_INTF_BASE + 0x004u) & ~(1u << 31)) | (1u << 29) | (1u << 30) | (early ? (1u << 31) : 0u);
     Write(d, EXT_INTF_BASE + 0x004u, cfg);
@@ -2517,17 +2621,50 @@ NTSTATUS A830DpuExtStart(PVOID adapter, const A830_DP_MODE *mode) {
     pub.Mixers    = mixers;
     pub.PartWidth = part;
     pub.RefreshHz = hz;
+    pub.PeriodQ12 = period;
     BOOLEAN syncRes = FALSE;
-    (VOID)a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, DpuExtSyncAccess, &pub, 0, &syncRes);
+    NTSTATUS publishStatus=a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle, DpuExtSyncAccess, &pub, 0, &syncRes);
 
+    if (!NT_SUCCESS(publishStatus) || !syncRes || !ReadAcquire(&g_DpuExt.Running)) {
+        InterlockedExchange(&ExtCheck, 4);
+        Write(d, EXT_INTF_BASE + INTF_EN, 0u);
+        KeMemoryBarrier();
+        A830DpuExtStop(adapter);
+        return STATUS_UNSUCCESSFUL;
+    }
+    if (wide) {
+        // A running flag is not proof of scanout. Check both counters and the first flush.
+        ULONG panel = TxFrame(d), ext = Read(d, EXT_INTF_BASE + 0xacu);
+        ULONG reason = 5;
+        for (ULONG i=0; i<40; ++i) {
+            DpuSleepMs(1);
+            if (TxFrame(d)==panel) continue;
+            reason = 6;
+            if (Read(d, EXT_INTF_BASE + 0xacu)==ext) continue;
+            reason = 7;
+            if (!(Read(d, EXT_CTL_BASE + CTL_FLUSH) & DpuExtPathFlushMask(mixers))) {reason=0;break;}
+        }
+        if (reason) {
+            InterlockedExchange(&ExtCheck, reason);
+            A830DpuExtStop(adapter);
+            return STATUS_IO_TIMEOUT;
+        }
+    }
     /* 按需拉起 PASSIVE_LEVEL 异步回退拷贝线程（仅处理离散 BO 或镜像缩放帧，直扫帧零唤醒） */
     InterlockedExchange(&g_DpuExt.CopyStop, 0);
     if (!g_DpuExt.CopyThreadHandle) {
         OBJECT_ATTRIBUTES oa;
         InitializeObjectAttributes(&oa, NULL, OBJ_KERNEL_HANDLE, NULL, NULL);
-        (VOID)PsCreateSystemThread(&g_DpuExt.CopyThreadHandle, THREAD_ALL_ACCESS, &oa, NULL, NULL, DpuExtCopyThreadMain, a);
+        NTSTATUS worker=PsCreateSystemThread(&g_DpuExt.CopyThreadHandle, THREAD_ALL_ACCESS, &oa, NULL, NULL, DpuExtCopyThreadMain, a);
+        if (!NT_SUCCESS(worker)) {
+            g_DpuExt.CopyThreadHandle=NULL;
+            InterlockedExchange(&ExtCheck, 8);
+            A830DpuExtStop(adapter);
+            return worker;
+        }
     }
 
+    InterlockedExchange(&ExtCheck, wide ? 9 : 10);
     InterlockedExchange(&a->ExtWidth, (LONG)mode->Width);
     InterlockedExchange(&a->ExtHeight, (LONG)mode->Height);
     InterlockedExchange(&a->ExtRefreshHz, (LONG)hz);
@@ -2600,19 +2737,20 @@ NTSTATUS A830DpuExtFlip(PVOID adapter, ULONGLONG physical, ULONG pitch,
                         ULONGLONG wddmAddress, ULONGLONG presentId) {
     A830_ADAPTER *a = adapter;
     if (!a || !a->Dpu) return STATUS_DEVICE_NOT_READY;
-    A830_DPU *d = a->Dpu;
-    if (!d->Enabled || !d->Registers) return STATUS_DEVICE_NOT_READY;
-    if (!ReadAcquire(&g_DpuExt.Running)) return STATUS_SUCCESS;
-
-    if (srcWidth == g_DpuExt.Width && srcHeight == g_DpuExt.Height &&
-        physical && physical <= MAXULONG && pitch >= srcWidth * 4u) {
-        DpuExtLatchAddress(d, physical, pitch, format, g_DpuExt.Mixers);
-        g_DpuExt.HasFrame = TRUE;
-        InterlockedExchange64((volatile LONG64 *)&a->ExtScanoutAddress, (LONG64)wddmAddress);
-        InterlockedExchange64((volatile LONG64 *)&a->ExtScanoutPresentId, (LONG64)presentId);
-        return STATUS_SUCCESS;
+    if(!physical || physical>MAXULONG || !srcWidth || !srcHeight || pitch>0xffff ||
+       pitch<(ULONGLONG)srcWidth*4u || (ULONGLONG)pitch*srcHeight>0x100000000ULL-physical)
+        return STATUS_NOT_SUPPORTED;
+    DPU_EXT_SYNC_ARG flip={0};
+    flip.Adapter=a;flip.Op=5;flip.Width=srcWidth;flip.Height=srcHeight;
+    flip.Phys=physical;flip.Stride=pitch;flip.Format=format;
+    flip.WddmAddr=wddmAddress;flip.PresentId=presentId;flip.FlipStatus=STATUS_DEVICE_NOT_READY;
+    if(KeGetCurrentIrql()>DISPATCH_LEVEL)DpuExtSyncAccess(&flip);
+    else {
+        BOOLEAN syncRes=FALSE;
+        if(!NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,DpuExtSyncAccess,&flip,0,&syncRes)) ||
+           !syncRes)return STATUS_UNSUCCESSFUL;
     }
-    return STATUS_NOT_SUPPORTED;
+    return flip.FlipStatus;
 }
 
 typedef struct _DPU_EXT_QUEUE_ARG {
@@ -2625,9 +2763,12 @@ static BOOLEAN DpuExtQueueSync(PVOID context) {
         if (arg->Req.Allocation) InterlockedDecrement(&arg->Req.Allocation->ScanoutReferences);
         return TRUE;
     }
+    if(g_DpuExt.PendingCopy.Valid)InterlockedIncrement(&ExtReplace);
     if (g_DpuExt.PendingCopy.Valid && g_DpuExt.PendingCopy.Allocation) {
         InterlockedDecrement(&g_DpuExt.PendingCopy.Allocation->ScanoutReferences);
     }
+    arg->Req.Epoch=g_DpuExt.Epoch;
+    arg->Req.Queued=PreciseTime();
     g_DpuExt.PendingCopy = arg->Req;
     return TRUE;
 }
@@ -2675,4 +2816,21 @@ BOOLEAN A830DpuExtIsRunning(PVOID adapter) {
 ULONG A830DpuExtRefreshHz(PVOID adapter) {
     UNREFERENCED_PARAMETER(adapter);
     return g_DpuExt.RefreshHz ? g_DpuExt.RefreshHz : 60u;
+}
+
+void A830ExtSample(PVOID adapter,BOOLEAN powered,ULONGLONG *v) {
+    A830_ADAPTER *a=adapter;
+    DPU_EXT_SYNC_ARG sample={0};
+    sample.Adapter=a;sample.Op=6u;
+    BOOLEAN res=FALSE;
+    if(powered && ReadAcquire(&g_DpuExt.Running) &&
+       NT_SUCCESS(a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,DpuExtSyncAccess,&sample,0,&res)) && res) {
+        v[0]=sample.SampleTime;v[1]=sample.Frame;v[2]=sample.Line;
+    }
+    v[3]=(ULONG)ReadAcquire(&ExtReplace);v[4]=(ULONG)ReadAcquire(&ExtDirect);
+    v[5]=(ULONG)ReadAcquire(&ExtBulk);v[6]=(ULONG)ReadAcquire(&ExtCached);
+    v[7]=(ULONG)ReadAcquire(&ExtOver);v[8]=(ULONG)ReadAcquire(&ExtOps);
+    v[9]=(ULONG)ReadAcquire(&ExtPeak);v[10]=(ULONG)ReadAcquire(&a->ExtMissed);
+    v[11]=(ULONGLONG)ReadAcquire64(&ExtCopyTime);v[12]=(ULONGLONG)ReadAcquire64(&ExtQueueTime);
+    v[13]=(ULONG)ReadAcquire64(&a->ExtClock);
 }

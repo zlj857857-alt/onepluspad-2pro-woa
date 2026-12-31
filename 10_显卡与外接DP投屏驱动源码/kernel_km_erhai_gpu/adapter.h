@@ -85,7 +85,15 @@ typedef struct {
     ULONG ExtFormat;
     ULONGLONG ExtScanoutAddress;
     ULONGLONG ExtScanoutPresentId;
-    ULONGLONG NextExtVsync;
+    volatile LONG R8Std, R8Bo, R8Primary, R8Stage, R8Fail, R8Status, R8Peak, R8Slow;
+    volatile LONG R11Caps1, R11Query[2], R11Null1, R11Yes1, R11Alloc1, R11Post1;
+    volatile LONG R11Rotate1, R11Size1, R11SrcW, R11SrcH, R11DstW, R11DstH;
+    volatile LONG R12Pair, R12PairOk, R12ModeOk, R12Orphan, R12Stale;
+    volatile LONG R7Vsync, R7Type, R7Address, R7Mpo, R7Blank, R7BadContext;
+    volatile LONG R7Visible, R7Initial, R7Ack, R7Reported;
+    /* One atomic publication: stream generation : period (100 ns, Q12). */
+    volatile LONG64 ExtClock;
+    volatile LONG ExtMissed;
     volatile LONG PrimaryPathActive;
     volatile LONG PrimarySourceId;
     volatile LONG ExtVsyncPending;
@@ -112,6 +120,12 @@ typedef struct {
     volatile LONG Resetting;
     volatile LONG PowerCalls,LastPowerUid,LastPowerState,LastPowerAction;
     volatile LONG64 StatIrqCount,StatIrqPollRescue,StatTdrCount,StatAllocFail;
+    /* Committed independent SDR source: format:height:width:pitch (16 bits each).
+       Never derive its layout from asynchronous DPU target dimensions. */
+    volatile LONG64 ExtLayout, ExtBacking;
+    volatile LONG64 R13Signal;
+    volatile LONG R13New,R13Std,R13Open,R13Escape,R13Import,R13Desc,R13Check,R13Drop;
+    volatile LONG R13Num,R13Den,R13Fallback,R13Unknown,R13Wrong,R13ModeFmt,R13From0,R13Blt;
 } A830_ADAPTER;
 static __forceinline LONG A830SetFailure(A830_ADAPTER *a,LONG status) {
     LONG previous=InterlockedExchange(&a->Failed,status);
@@ -140,7 +154,10 @@ static __forceinline VOID A830WakeDisplay(A830_ADAPTER *a) {
 }
 typedef struct { A830_ADAPTER *Adapter; A830_PROCESS *Process; } A830_DEVICE;
 struct A830_CONTEXT { A830_ADAPTER *Adapter; PEPROCESS Process; PKEVENT Completion; GPU_BO CompletionBuffer; PVOID CompletionMap; EX_RUNDOWN_REF Jobs; LIST_ENTRY Entry; KSPIN_LOCK TokenLock; LIST_ENTRY Rendered; NPAGED_LOOKASIDE_LIST RenderPool; BOOLEAN Closing,Virtual,System; ULONG Node; ULONGLONG ClientLease; A830_PROCESS *AddressSpace; ULONGLONG PagingRoot; };
-struct A830_ALLOCATION { A830_RESOURCE Resource; LIST_ENTRY Entry,ReleaseEntry; SINGLE_LIST_ENTRY AddressEntry; GPU_BO Buffer; ULONG References; ULONGLONG ReleaseFence; BOOLEAN ReleasePending; volatile LONG ScanoutReferences;D3DGPU_PHYSICAL_ADDRESS Resident; };
+struct A830_ALLOCATION { A830_RESOURCE Resource; LIST_ENTRY Entry,ReleaseEntry; SINGLE_LIST_ENTRY AddressEntry; GPU_BO Buffer; ULONG References; ULONGLONG ReleaseFence; BOOLEAN ReleasePending; volatile LONG ScanoutReferences;D3DGPU_PHYSICAL_ADDRESS Resident;
+    D3DDDI_RATIONAL ExternalRate;
+    BOOLEAN ExternalPrimary;
+};
 NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation);
 VOID A830SharedDestroy(A830_ALLOCATION *allocation);
 NTSTATUS APIENTRY A830Escape(HANDLE adapter,const DXGKARG_ESCAPE *args);

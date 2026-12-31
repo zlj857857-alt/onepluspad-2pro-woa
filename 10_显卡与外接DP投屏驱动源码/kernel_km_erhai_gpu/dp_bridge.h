@@ -38,7 +38,7 @@ BOOLEAN A830DpIsConnected(PVOID adapter);
 BOOLEAN A830DpGetSnapshot(PVOID adapter, A830_DP_SNAPSHOT *out);
 ULONG A830DpCopyEdid(PVOID adapter, ULONG offset, PVOID dst, ULONG maxLen);
 VOID A830DpSetActive(PVOID adapter, BOOLEAN active);
-VOID A830DpSelectMode(PVOID adapter, ULONG width, ULONG height, ULONG hz);
+BOOLEAN A830DpSelectMode(PVOID adapter, const A830_DP_MODE *mode);
 VOID A830DpSetSystemAwake(PVOID adapter, BOOLEAN awake);
 
 /* DPU 外接输出桥接（由 dpu.c 实现，CTL1 + LM4/LM5 + MERGE_3D_2 + DMA0/DMA1 + INTF0） */

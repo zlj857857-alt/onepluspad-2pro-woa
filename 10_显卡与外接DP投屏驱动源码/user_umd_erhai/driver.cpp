@@ -222,13 +222,13 @@ HRESULT APIENTRY _Present1(DXGI_DDI_ARG_PRESENT1 *p) {
  return hr;
 }
 HRESULT APIENTRY _GetMultiplaneOverlayCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *p) {
- if(!p || p->VidPnSourceId)return E_INVALIDARG;
+ if(!p || p->VidPnSourceId>1)return E_INVALIDARG;
  p->MultiplaneOverlayCaps.MaxPlanes=1;
  p->MultiplaneOverlayCaps.NumCapabilityGroups=1;
  return S_OK;
 }
 HRESULT APIENTRY _GetMultiplaneOverlayGroupCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *p) {
- if(!p || p->VidPnSourceId || p->GroupIndex)return E_INVALIDARG;
+ if(!p || p->VidPnSourceId>1 || p->GroupIndex)return E_INVALIDARG;
  auto &g=p->MultiplaneOverlayGroupCaps;
  g.NumPlanes=1;
  g.MaxStretchFactor=1.0f;

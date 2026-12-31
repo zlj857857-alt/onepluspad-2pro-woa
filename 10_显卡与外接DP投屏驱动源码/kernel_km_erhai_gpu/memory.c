@@ -83,8 +83,17 @@ NTSTATUS APIENTRY A830CreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATION *
     ULONG i=0;NTSTATUS status=STATUS_INVALID_PARAMETER;
     for(;i<p->NumAllocations;i++) {
         DXGK_ALLOCATIONINFO *info=p->pAllocationInfo+i;
-        if(info->PrivateDriverDataSize!=sizeof(A830_RESOURCE) || !info->pPrivateDriverData)break;
+        BOOLEAN tagged=info->PrivateDriverDataSize==sizeof(A830_PRIMARY_RESOURCE);
+        if((!tagged && info->PrivateDriverDataSize!=sizeof(A830_RESOURCE)) || !info->pPrivateDriverData)break;
         A830_RESOURCE r=*(A830_RESOURCE *)info->pPrivateDriverData;
+        A830_PRIMARY_RESOURCE mode={0};
+        if(tagged) {
+            RtlCopyMemory(&mode,info->pPrivateDriverData,sizeof(mode));
+            if(mode.VidPnSourceId!=1 || mode.Flags ||
+               (r.Flags!=A830_RESOURCE_PRIMARY && r.Flags!=(A830_RESOURCE_PRIMARY|A830_RESOURCE_OWNED)))break;
+            if(!(r.Flags&A830_RESOURCE_OWNED) && (!A830ScanoutFormat(r.Format) ||
+               !r.Width || !r.Height || r.Width>r.Pitch/4 || r.Height>r.Size/r.Pitch))break;
+        }
         BOOLEAN shared=(r.Flags&1) || ((r.Flags&A830_RESOURCE_OWNED) && !(r.Flags&A830_RESOURCE_PRIMARY));
         ULONGLONG limit=shared?min(((A830_ADAPTER *)adapter)->Memory.Shared.Bytes,(ULONGLONG)GPU_BUFFER_LIMIT):A830_SEGMENT_BYTES;
         if(r.Version!=A830_ABI_VERSION || !r.Size || r.Size>limit || (r.Flags&~7u) || r.Rotation>D3DDDI_ROTATION_270)break;
@@ -98,6 +107,23 @@ NTSTATUS APIENTRY A830CreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATION *
         A830_ALLOCATION *allocation=ExAllocatePool2(POOL_FLAG_NON_PAGED,sizeof(*allocation),GPU_TAG);
         if(!allocation){status=STATUS_INSUFFICIENT_RESOURCES;break;}
         allocation->Resource=r;info->hAllocation=allocation;info->Size=(r.Size+4095)&~4095u;
+        allocation->ExternalPrimary=tagged;
+        if(tagged) {
+            A830_ADAPTER *ad=adapter;
+            allocation->ExternalRate=mode.RefreshRate;
+            if(!mode.RefreshRate.Numerator || !mode.RefreshRate.Denominator) {
+                allocation->ExternalRate=(D3DDDI_RATIONAL){0};
+                ULONGLONG layout=(ULONGLONG)ReadAcquire64(&ad->ExtLayout);
+                if(layout && r.Width==((layout>>16)&0xffffu) && r.Height==((layout>>32)&0xffffu)) {
+                    ULONGLONG freq=(ULONGLONG)ReadAcquire64(&ad->R13Signal);
+                    if(freq && layout==(ULONGLONG)ReadAcquire64(&ad->ExtLayout)) {
+                        allocation->ExternalRate=(D3DDDI_RATIONAL){(UINT)(freq>>32),(UINT)freq};
+                        InterlockedIncrement(&ad->R13Fallback);
+                    }
+                }
+                if(!allocation->ExternalRate.Numerator)InterlockedIncrement(&ad->R13Unknown);
+            }
+        }
         if(r.Flags&A830_RESOURCE_OWNED) {
             status=A830SharedCreate(allocation);
             if(!NT_SUCCESS(status)){ExFreePoolWithTag(allocation,GPU_TAG);info->hAllocation=NULL;break;}
@@ -108,6 +134,12 @@ NTSTATUS APIENTRY A830CreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATION *
                resident together during a mode change. Resource.Size and the
                scanout BO retain the full image extent. */
             info->Size=4096;
+        }
+        if(tagged) {
+            A830_ADAPTER *ad=adapter;
+            if(r.Flags&A830_RESOURCE_OWNED)InterlockedIncrement(&ad->R13New);
+            else InterlockedIncrement(&ad->R13Std);
+            InterlockedExchange(&ad->R13ModeFmt,(LONG)r.Format);
         }
         info->PitchAlignedSize=0;info->HintedBank.Value=0;info->PhysicalAdapterIndex=0;
         info->pAllocationUsageHint=NULL;info->AllocationPriority=D3DDDI_ALLOCATIONPRIORITY_NORMAL;
@@ -128,13 +160,17 @@ NTSTATUS APIENTRY A830CreateAllocation(HANDLE adapter,DXGKARG_CREATEALLOCATION *
         }
     }
     if(i==p->NumAllocations)return STATUS_SUCCESS;
+    if(NT_SUCCESS(status))status=STATUS_INVALID_PARAMETER;
     while(i){i--;A830_ALLOCATION *allocation=p->pAllocationInfo[i].hAllocation;if(allocation->Buffer.Mdl)A830SharedDestroy(allocation);else ExFreePoolWithTag(allocation,GPU_TAG);p->pAllocationInfo[i].hAllocation=NULL;}
     if(resource){ExFreePoolWithTag(resource,GPU_TAG);p->hResource=NULL;}
     return status;
 }
 NTSTATUS APIENTRY A830DestroyAllocation(HANDLE adapter,const DXGKARG_DESTROYALLOCATION *p) {
-    UNREFERENCED_PARAMETER(adapter);
-    for(ULONG i=0;i<p->NumAllocations;i++){A830_ALLOCATION *allocation=p->pAllocationList[i];if(allocation->Buffer.Mdl)A830SharedDestroy(allocation);else ExFreePoolWithTag(allocation,GPU_TAG);}
+    for(ULONG i=0;i<p->NumAllocations;i++){
+        A830_ALLOCATION *allocation=p->pAllocationList[i];
+        if(allocation->ExternalPrimary)InterlockedIncrement(&((A830_ADAPTER *)adapter)->R13Drop);
+        if(allocation->Buffer.Mdl)A830SharedDestroy(allocation);else ExFreePoolWithTag(allocation,GPU_TAG);
+    }
     if(p->Flags.DestroyResource && p->hResource)ExFreePoolWithTag(p->hResource,GPU_TAG);
     return STATUS_SUCCESS;
 }
@@ -162,6 +198,7 @@ NTSTATUS APIENTRY A830Escape(HANDLE adapter,const DXGKARG_ESCAPE *p) {
     DXGKARG_RELEASE_HANDLE release=NULL;
     A830_ALLOCATION *allocation=a->Dxgk.DxgkCbAcquireHandleData(&get,&release);
     if(!allocation || !allocation->Buffer.Mdl){if(release){DXGKARGCB_RELEASEHANDLEDATA drop={release,DXGK_HANDLE_ALLOCATION};a->Dxgk.DxgkCbReleaseHandleData(drop);}return STATUS_INVALID_HANDLE;}
+    if(allocation->ExternalPrimary)InterlockedIncrement(&a->R13Escape);
     address->Address=allocation->Buffer.Address;address->Size=allocation->Buffer.Size;
     address->Pitch=allocation->Resource.Pitch;address->Format=allocation->Resource.Format;
     if(release){DXGKARGCB_RELEASEHANDLEDATA drop={release,DXGK_HANDLE_ALLOCATION};a->Dxgk.DxgkCbReleaseHandleData(drop);}

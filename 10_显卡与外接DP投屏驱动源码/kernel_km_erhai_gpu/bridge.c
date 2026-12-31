@@ -124,7 +124,34 @@ static VOID MarkDeferred(A830_BRIDGE *g,A830_CLIENT *c,ULONG slot,BOOLEAN import
     if(GpuDeferFree(&c->Deferred,slot,imported,fence)){InterlockedIncrement(&g->DeferredPending);QueueClientDeferred(g,c);}
     if(g->Adapter)A830WakeDisplay(g->Adapter);
 }
+/* R8: only owned primary candidates in the independent 1080p topology.
+   Width alone is not proof of a surface's destination. */
+static BOOLEAN R8StagePrimary(BOOLEAN ext,ULONG flags,ULONG w,ULONG h,ULONG ew,ULONG eh,
+                              LONG path,LONG src,LONG prim,ULONG pw,ULONG ph) {
+    return ext && (flags&A830_RESOURCE_PRIMARY) && w==1920 && h==1080 && ew==w && eh==h &&
+           path && src==1 && prim==0 && pw && ph && (pw!=w || ph!=h);
+}
+/* Expand only for a tagged, owned primary on a matching independent source.
+   Keep the R8 heuristic for legacy 1080p packets without source metadata. */
+static BOOLEAN ExtTaggedStage(const A830_ALLOCATION *al,ULONGLONG layout) {
+    return al->ExternalPrimary && layout && (al->Resource.Flags&A830_RESOURCE_PRIMARY) &&
+           al->Resource.Width==((layout>>16)&0xffffu) && al->Resource.Height==((layout>>32)&0xffffu);
+}
+static NTSTATUS ExtStageAllocate(A830_ALLOCATION *allocation,ULONG size) {
+    /* Owned, tagged RGB primary on the independent path only.
+       Same GPU mapping and read-side MDL maintenance as cached scanout.
+       Do not take pages out of the panel's contiguous scanout pool. */
+    D3DDDI_RATIONAL r=allocation->ExternalRate;
+    if(allocation->ExternalPrimary && r.Denominator &&
+       (r.Numerator>75ULL*r.Denominator ||
+        (ULONGLONG)allocation->Resource.Width*allocation->Resource.Height*r.Numerator>
+          1920ULL*1080*75*r.Denominator) &&
+       NT_SUCCESS(GpuAllocateCached(&allocation->Buffer,size)))return STATUS_SUCCESS;
+    return GpuAllocate(&allocation->Buffer,size);
+}
 NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation) {
+    BOOLEAN sample=allocation->ExternalPrimary || (allocation->Resource.Width==1920 && allocation->Resource.Height==1080);
+    ULONGLONG begin=sample?KeQueryInterruptTime():0;
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
     /* TDR 复位期间存在短暂停机空窗：释放 Bridge.Lock 等待复位完成（最多 3 秒），防止 DWM 重建主表面撞上 STATUS_DEVICE_NOT_READY */
     if(Bridge.Adapter && ReadAcquire(&Bridge.Adapter->Resetting) &&
@@ -161,13 +188,19 @@ NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation) {
         /* 非原生游戏/DWM 主表面优先分配 <4GiB 物理连续显存以直通 SM8750 DPU QSEED4 零拷贝硬件缩放，
            省去 3 线程 CPU 软件放大与 5.5 GB/s 共享显存带宽；若连续内存不足则无缝回退 MmCached 软缩放。 */
         BOOLEAN hwScale=nonNativeScanout && A830DpuCanScale(a) && A830DisplayWantHwScale(a);
-        status=allocation->Resource.Format==A830_FORMAT_NV12?
+        BOOLEAN stage=(extScanout && ExtTaggedStage(allocation,(ULONGLONG)ReadAcquire64(&a->ExtLayout))) ||
+            R8StagePrimary(extScanout,allocation->Resource.Flags,allocation->Resource.Width,height,
+            extW,extH,ReadAcquire(&a->ExtPathActive),ReadAcquire(&a->ExtSourceId),ReadAcquire(&a->PrimarySourceId),curSrcW,curSrcH);
+        if(stage)InterlockedIncrement(&a->R8Stage);
+        /* Same mapped BO fallback as pool exhaustion, without trying a low
+           contiguous allocation while holding Bridge.Lock. */
+        status=stage?ExtStageAllocate(allocation,size):allocation->Resource.Format==A830_FORMAT_NV12?
             GpuAllocateContiguous(&allocation->Buffer,size,MmWriteCombined,0xdfffffff,0):
             (scanout || extScanout)?A830ScanoutAllocate(a,&allocation->Buffer,size):
             hwScale?GpuAllocateContiguous(&allocation->Buffer,size,MmWriteCombined,0xdfffffff,0):
             nonNativeScanout?GpuAllocateCached(&allocation->Buffer,size):STATUS_NOT_SUPPORTED;
         if(!NT_SUCCESS(status) && hwScale)status=GpuAllocateCached(&allocation->Buffer,size);
-        if(!NT_SUCCESS(status) && allocation->Resource.Format!=A830_FORMAT_NV12)status=GpuAllocate(&allocation->Buffer,size);
+        if(!stage && !NT_SUCCESS(status) && allocation->Resource.Format!=A830_FORMAT_NV12)status=GpuAllocate(&allocation->Buffer,size);
         if(!NT_SUCCESS(status))goto done;
         size=allocation->Buffer.Size;
         /* The address-ordered list exposes each free interval once. */
@@ -185,6 +218,15 @@ NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation) {
         allocation->References=1;
     }
 done:
+    if(sample && Bridge.Adapter) {
+        A830_ADAPTER *ad=Bridge.Adapter;
+        LONG us=(LONG)min((KeQueryInterruptTime()-begin)/10ULL,2147483647ULL);
+        InterlockedIncrement(&ad->R8Bo);
+        if(allocation->Resource.Flags&A830_RESOURCE_PRIMARY)InterlockedIncrement(&ad->R8Primary);
+        if(us>ReadAcquire(&ad->R8Peak))InterlockedExchange(&ad->R8Peak,us);
+        if(us>=50000)InterlockedIncrement(&ad->R8Slow);
+        if(!NT_SUCCESS(status)){InterlockedIncrement(&ad->R8Fail);InterlockedExchange(&ad->R8Status,status);}
+    }
     if(!NT_SUCCESS(status) && Bridge.Adapter)InterlockedIncrement64(&Bridge.Adapter->StatAllocFail);
     KeReleaseMutex(&Bridge.Lock,FALSE);return status;
 }
@@ -641,6 +683,7 @@ static NTSTATUS Io(A830_BRIDGE *g,A830_CLIENT *c,PIRP request,ULONG code,ULONG i
             ULONG slot=RtlFindClearBitsAndSet(&c->ImportSlots,1,c->ImportHint);
             if(slot==MAXULONG)return STATUS_INSUFFICIENT_RESOURCES;
             c->ImportHint=(slot+1)%GPU_MAX_BUFFERS;SharedRetain(allocation);c->Imports[slot]=allocation;
+            if(g->Adapter && allocation->ExternalPrimary)InterlockedIncrement(&g->Adapter->R13Import);
             *(PULONG)out=0x80000000u|(slot+1);bytes=sizeof(ULONG);status=STATUS_SUCCESS;
         }
     } else if(code==GPU_IOCTL_SHARED_RELEASE && inLength==sizeof(ULONG) && !outLength) {
