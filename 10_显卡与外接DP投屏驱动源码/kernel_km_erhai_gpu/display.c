@@ -172,16 +172,22 @@ static D3DKMDT_VIDEO_SIGNAL_INFO ExtModeSignal(const A830_DP_MODE *m) {
     s.ScanLineOrdering=D3DDDI_VSSLO_PROGRESSIVE;
     return s;
 }
-static BOOLEAN ExtSignalValid(const A830_DP_SNAPSHOT *sn,const D3DKMDT_VIDEO_SIGNAL_INFO *s,ULONG *outHz) {
-    if(!sn || !sn->Connected || !s->VSyncFreq.Denominator)return FALSE;
-    ULONG hz=(ULONG)(((ULONGLONG)s->VSyncFreq.Numerator+s->VSyncFreq.Denominator/2)/s->VSyncFreq.Denominator);
+static BOOLEAN ExtSignalValid(const A830_DP_SNAPSHOT *sn,const D3DKMDT_VIDEO_SIGNAL_INFO *s,ULONG *index) {
+    if(!sn || !sn->Connected || !s->VSyncFreq.Numerator || !s->VSyncFreq.Denominator ||
+       sn->ModeCount>A830_DP_MAX_MODES)return FALSE;
+    /* Compare the same rational timings we publish. A reduced fraction is
+       valid; another raster at the same rounded Hz is not interchangeable. */
     for(ULONG i=0;i<sn->ModeCount;i++) {
-        ULONG mhz=(sn->Modes[i].Refresh16_16+32768u)>>16;
-        if(sn->Modes[i].Width==s->ActiveSize.cx && sn->Modes[i].Height==s->ActiveSize.cy &&
-           mhz+2u>=hz && mhz<=hz+2u) {
-            if(outHz)*outHz=mhz;
-            return TRUE;
-        }
+        const A830_DP_MODE *m=&sn->Modes[i];
+        if(m->Width!=s->ActiveSize.cx || m->Height!=s->ActiveSize.cy || !m->PixelKhz)continue;
+        D3DKMDT_VIDEO_SIGNAL_INFO t=ExtModeSignal(m);
+        if((s->PixelRate && s->PixelRate!=t.PixelRate) ||
+           (s->TotalSize.cx && s->TotalSize.cx!=t.TotalSize.cx) ||
+           (s->TotalSize.cy && s->TotalSize.cy!=t.TotalSize.cy) ||
+           (ULONGLONG)s->VSyncFreq.Numerator*t.VSyncFreq.Denominator!=
+           (ULONGLONG)t.VSyncFreq.Numerator*s->VSyncFreq.Denominator)continue;
+        if(index)*index=i;
+        return TRUE;
     }
     return FALSE;
 }
@@ -477,6 +483,9 @@ static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
     SIZE_T count=0;status=t->pfnGetNumPaths(topology,&count);if(!NT_SUCCESS(status))return status;
 
     if(!count){
+        InterlockedExchange64(&a->ExtLayout,0);
+        InterlockedExchange64(&a->ExtBacking,0);
+        InterlockedExchange64(&a->R13Signal,0);
         a->ScanoutPitch=0;
         InterlockedExchange(&a->PrimaryPathActive,0);
         InterlockedExchange(&a->ExtPathActive,0);
@@ -501,12 +510,10 @@ static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
     }
     if(!valid)return STATUS_GRAPHICS_VIDPN_MODALITY_NOT_SUPPORTED;
 
-    InterlockedExchange(&a->PrimaryPathActive,hasPrim?1:0);
-    InterlockedExchange(&a->PrimarySourceId,(LONG)primSrc);
-    InterlockedExchange(&a->ExtPathActive,hasExt?1:0);
-    InterlockedExchange(&a->ExtSourceId,(LONG)extSrc);
-    A830DpSetActive(a,hasExt);
-    if(hasExt)A830WakeDisplay(a);
+    /* Only publish the new no-handle layout after both ends validate. */
+    LONG extPitch=0,extW=0,extH=0;
+    ULONGLONG extSignal=0,backing=0;
+    ULONG extFormat=0;
 
     if(hasPrim) {
         InterlockedExchange(&a->SourceScaling,(LONG)primScaling);
@@ -544,9 +551,12 @@ static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
         if(NT_SUCCESS(status) && m) {
             if(!SourceModeValidFor(a,extSrc,m))status=STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_SOURCE_MODE;
             else {
-                a->ExtFormat=m->Format.Graphics.PixelFormat;
-                InterlockedExchange(&a->ExtWidth,(LONG)m->Format.Graphics.PrimSurfSize.cx);
-                InterlockedExchange(&a->ExtHeight,(LONG)m->Format.Graphics.PrimSurfSize.cy);
+                extFormat=m->Format.Graphics.PixelFormat;
+                const D3DKMDT_GRAPHICS_RENDERING_FORMAT *g=&m->Format.Graphics;
+                if((g->PixelFormat==D3DDDIFMT_A8R8G8B8 || g->PixelFormat==D3DDDIFMT_X8R8G8B8 ||
+                    g->PixelFormat==D3DDDIFMT_A8B8G8R8) && !(g->Stride&3) && g->Stride<=0xffff)
+                    extPitch=(LONG)g->Stride;
+                extW=(LONG)g->PrimSurfSize.cx;extH=(LONG)g->PrimSurfSize.cy;
             }
             i->pfnReleaseModeInfo(set,m);
         }
@@ -557,16 +567,48 @@ static NTSTATUS APIENTRY Commit(HANDLE adapter,const DXGKARG_COMMITVIDPN *p) {
         const D3DKMDT_VIDPN_TARGET_MODE *tm=NULL;status=ti->pfnAcquirePinnedModeInfo(target,&tm);
         if(NT_SUCCESS(status) && tm) {
             A830_DP_SNAPSHOT sn;
-            ULONG extHz=60;
-            if(!A830DpGetSnapshot(a,&sn) || !ExtSignalValid(&sn,&tm->VideoSignalInfo,&extHz)) {
+            ULONG index=0;
+            if(!A830DpGetSnapshot(a,&sn) || !ExtSignalValid(&sn,&tm->VideoSignalInfo,&index) ||
+               !A830DpSelectMode(a,&sn.Modes[index])) {
                 status=STATUS_GRAPHICS_INVALID_VIDEO_PRESENT_TARGET_MODE;
             } else {
-                A830DpSelectMode(a,tm->VideoSignalInfo.ActiveSize.cx,tm->VideoSignalInfo.ActiveSize.cy,extHz);
+                /* Retain the actual source for scaled segment flips, but only
+                   expose native independent layouts for joint MPO / rate fallback. */
+                if(extPitch)backing=((ULONGLONG)extFormat<<48)|((ULONGLONG)extH<<32)|((ULONGLONG)extW<<16)|(ULONG)extPitch;
+                if(extSrc!=1 || (hasPrim && primSrc!=0) || tm->VideoSignalInfo.ActiveSize.cx!=(ULONG)extW || tm->VideoSignalInfo.ActiveSize.cy!=(ULONG)extH)
+                    extPitch=0;
+                if(extPitch) {
+                    D3DDDI_RATIONAL rate=tm->VideoSignalInfo.VSyncFreq;
+                    if(rate.Numerator && rate.Denominator)
+                        extSignal=((ULONGLONG)rate.Numerator<<32)|rate.Denominator;
+                }
             }
             ti->pfnReleaseModeInfo(target,tm);
-        } else if(status==STATUS_GRAPHICS_MODE_NOT_PINNED)status=STATUS_SUCCESS;
+        } else {
+            extPitch=0;
+            if(status==STATUS_GRAPHICS_MODE_NOT_PINNED)status=STATUS_SUCCESS;
+        }
         v->pfnReleaseTargetModeSet(p->hFunctionalVidPn,target);
+        if(!NT_SUCCESS(status))return status;
     }
+    /* Avoid waking DP with the previous target mode on a new connection.
+     * Invalid commits keep the previously published path and pitch. */
+    InterlockedExchange64(&a->ExtLayout,0);
+    InterlockedExchange64(&a->ExtBacking,0);
+    InterlockedExchange64(&a->R13Signal,(LONG64)extSignal);
+    InterlockedExchange(&a->PrimarySourceId,(LONG)primSrc);
+    InterlockedExchange(&a->PrimaryPathActive,hasPrim?1:0);
+    if(extW && extH) {
+        a->ExtFormat=extFormat;
+        InterlockedExchange(&a->ExtWidth,extW);
+        InterlockedExchange(&a->ExtHeight,extH);
+    }
+    InterlockedExchange(&a->ExtSourceId,(LONG)extSrc);
+    InterlockedExchange(&a->ExtPathActive,hasExt?1:0);
+    InterlockedExchange64(&a->ExtBacking,(LONG64)backing);
+    if(extPitch && extSignal)InterlockedExchange64(&a->ExtLayout,(LONG64)backing);
+    A830DpSetActive(a,hasExt);
+    if(hasExt)A830WakeDisplay(a);
     return status;
 }
 static NTSTATUS APIENTRY Timings(HANDLE adapter,DXGKARG_SETTIMINGSFROMVIDPN *p) {
@@ -620,38 +662,104 @@ static BOOLEAN CompatibleFallbackFormat(ULONG format,ULONG displayFormat) {
 static NTSTATUS SetAddress(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEADDRESS *p,ULONGLONG presentId);
 VOID QcomGpuScanoutHintDirty(PVOID context,const RECT *rects,UINT count);
 VOID QcomGpuScanoutCancelScale(PVOID context);
+/* R5: cumulative across plugs; count before Running to catch lost first presents. */
+static volatile LONG ExtSeen[2], ExtEarly, ExtInvalid, ExtCopyTry, ExtQueueErr;
+void A830R5Route(PVOID adapter, ULONG *v) {
+    A830_ADAPTER *a=adapter;
+    v[0]=ReadAcquire(&a->ExtPathActive); v[1]=ReadAcquire(&a->ExtSourceId);
+    v[2]=ReadAcquire(&ExtSeen[0]); v[3]=ReadAcquire(&ExtSeen[1]);
+    v[4]=ReadAcquire(&ExtEarly); v[5]=ReadAcquire(&ExtInvalid);
+    v[12]=ReadAcquire(&a->R7Vsync); v[13]=ReadAcquire(&a->R7Type);
+    v[14]=ReadAcquire(&a->R7Address); v[15]=ReadAcquire(&a->R7Mpo);
+    v[16]=ReadAcquire(&a->R7Blank); v[17]=ReadAcquire(&a->R7BadContext);
+    v[18]=ReadAcquire(&a->R7Visible); v[19]=ReadAcquire(&a->R7Ack);
+    v[20]=ReadAcquire(&a->R7Reported);
+    v[21]=ReadAcquire(&a->R8Std);v[22]=ReadAcquire(&a->R8Bo);
+    v[23]=ReadAcquire(&a->R8Primary);v[24]=ReadAcquire(&a->R8Stage);
+    v[25]=ReadAcquire(&a->R8Fail);v[26]=ReadAcquire(&a->R8Status);
+    v[27]=ReadAcquire(&a->R8Peak);v[28]=ReadAcquire(&a->R8Slow);
+    v[29]=ReadAcquire(&a->R11Caps1);v[30]=ReadAcquire(&a->R11Query[0]);v[31]=ReadAcquire(&a->R11Query[1]);
+    v[32]=ReadAcquire(&a->R11Null1);v[33]=ReadAcquire(&a->R11Yes1);v[34]=ReadAcquire(&a->R11Alloc1);
+    v[35]=ReadAcquire(&a->R11Post1);v[36]=ReadAcquire(&a->R11Rotate1);v[37]=ReadAcquire(&a->R11Size1);
+    v[38]=ReadAcquire(&a->R11SrcW);v[39]=ReadAcquire(&a->R11SrcH);
+    v[40]=ReadAcquire(&a->R11DstW);v[41]=ReadAcquire(&a->R11DstH);
+    v[42]=ReadAcquire(&a->R12Pair);v[43]=ReadAcquire(&a->R12PairOk);
+    v[44]=ReadAcquire(&a->R12ModeOk);v[45]=ReadAcquire(&a->R12Orphan);
+    v[46]=ReadAcquire(&a->R12Stale);v[47]=(ULONG)ReadAcquire64(&a->ExtLayout)&0xffffu;
+    v[48]=ReadAcquire(&a->R13New);v[49]=ReadAcquire(&a->R13Std);
+    v[50]=ReadAcquire(&a->R13Open);v[51]=ReadAcquire(&a->R13Escape);
+    v[52]=ReadAcquire(&a->R13Import);v[53]=ReadAcquire(&a->R13Desc);
+    v[54]=ReadAcquire(&a->R13Check);v[55]=ReadAcquire(&a->R13Drop);
+    v[56]=ReadAcquire(&a->R13Num);v[57]=ReadAcquire(&a->R13Den);
+    v[58]=ReadAcquire(&a->R13Fallback);v[59]=ReadAcquire(&a->R13Unknown);
+    v[60]=ReadAcquire(&a->R13Wrong);v[61]=ReadAcquire(&a->R13ModeFmt);
+    v[62]=ReadAcquire(&a->R13From0);v[63]=ReadAcquire(&a->R13Blt);
+    v[6]=ReadAcquire(&ExtCopyTry); v[7]=ReadAcquire(&ExtQueueErr);
+}
+static BOOLEAN ExtSurfaceValid(ULONG w, ULONG h, ULONG pitch, ULONGLONG capacity) {
+    return w && h && w<=MAXULONG/4u && pitch>=w*4u && (ULONGLONG)pitch*h<=capacity;
+}
 static VOID PushFrameToExtDp(A830_ADAPTER *a,A830_ALLOCATION *allocation,ULONGLONG address,ULONGLONG physical,ULONG pitch,ULONG srcW,ULONG srcH,ULONG format,ULONGLONG presentId) {
-    if(!ReadAcquire(&a->ExtPathActive) || !A830DpuExtIsRunning(a))return;
+    if(!ReadAcquire(&a->ExtPathActive) || !A830DpuExtIsRunning(a)){InterlockedIncrement(&ExtEarly);return;}
     /* 快路径：物理连续 <4GiB 且分辨率与外接输出一致时，在显示中断锁下直接 0 拷贝无锁锁存 DMA0/DMA1 地址 */
-    if((!allocation || allocation->Buffer.Contiguous) && physical && physical<=MAXULONG) {
+    if((!allocation || allocation->Buffer.Contiguous) && physical && physical<=MAXULONG && (ULONGLONG)pitch*srcH<=0x100000000ULL-physical) {
         if(NT_SUCCESS(A830DpuExtFlip(a,physical,pitch,srcW,srcH,format,address,presentId)))return;
     }
     /* 回退路径（离散 BO 或镜像缩放）：严禁在 DIRQL 下做自旋锁/映射/整帧拷贝，投递至 PASSIVE_LEVEL 异步拷贝线程 */
     ULONGLONG segOff=address;
     if(segOff>=A830_SEGMENT_ADDRESS)segOff-=A830_SEGMENT_ADDRESS;
-    (VOID)A830DpuExtQueueCopy(a,allocation,segOff,pitch,srcW,srcH,format,address,presentId);
+    InterlockedIncrement(&ExtCopyTry);
+    if(!NT_SUCCESS(A830DpuExtQueueCopy(a,allocation,segOff,pitch,srcW,srcH,format,address,presentId)))InterlockedIncrement(&ExtQueueErr);
 }
 static NTSTATUS SetAddress(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEADDRESS *p,ULONGLONG presentId) {
     A830_ADAPTER *a=adapter;
+    if(p->VidPnSourceId==1)InterlockedIncrement(&a->R7Address);
     if(p->VidPnSourceId>1 || !a->FramebufferSize || !a->Memory.Segment.Cpu)return STATUS_INVALID_PARAMETER;
     A830_ALLOCATION *allocation=p->hAllocation;
     BOOLEAN isPrim=ReadAcquire(&a->PrimaryPathActive) && ((ULONG)ReadAcquire(&a->PrimarySourceId)==p->VidPnSourceId);
     BOOLEAN isExt=ReadAcquire(&a->ExtPathActive) && ((ULONG)ReadAcquire(&a->ExtSourceId)==p->VidPnSourceId);
+    if(ReadAcquire(&a->ExtPathActive))InterlockedIncrement(&ExtSeen[p->VidPnSourceId]);
+    if(allocation && p->VidPnSourceId==0 && ReadAcquire(&a->ExtPathActive)){
+        if(allocation->ExternalPrimary)InterlockedIncrement(&a->R13Wrong);
+        ULONGLONG layout=(ULONGLONG)ReadAcquire64(&a->ExtLayout);
+        if(layout && allocation->Resource.Width==((layout>>16)&0xffffu) && allocation->Resource.Height==((layout>>32)&0xffffu))
+            InterlockedIncrement(&a->R13From0);
+    }
+    /* Late flips during topology teardown must not land on the panel. */
+    if(p->VidPnSourceId==1 && !isPrim && !isExt) {
+        InterlockedIncrement(&a->R12Orphan);
+        return STATUS_SUCCESS;
+    }
     if(!isPrim && isExt) {
-        ULONG defW=(ULONG)ReadAcquire(&a->ExtWidth);if(!defW)defW=1920;
-        ULONG defH=(ULONG)ReadAcquire(&a->ExtHeight);if(!defH)defH=1080;
-        ULONG srcW=allocation?allocation->Resource.Width:defW;
-        ULONG srcH=allocation?allocation->Resource.Height:defH;
-        ULONG pitch=allocation?allocation->Resource.Pitch:((srcW*4+255)&~255u);
-        ULONG format=allocation?allocation->Resource.Format:(a->ExtFormat?a->ExtFormat:D3DDDIFMT_A8R8G8B8);
+        ULONGLONG layout=(ULONGLONG)ReadAcquire64(&a->ExtBacking);
+        if(!allocation && !layout) {
+            InterlockedIncrement(&ExtInvalid);return STATUS_INVALID_PARAMETER;
+        }
+        ULONG srcW=allocation?allocation->Resource.Width:(ULONG)(layout>>16)&0xffffu;
+        ULONG srcH=allocation?allocation->Resource.Height:(ULONG)(layout>>32)&0xffffu;
+        ULONG pitch=allocation?allocation->Resource.Pitch:(ULONG)layout&0xffffu;
+        ULONG format=allocation?allocation->Resource.Format:(ULONG)(layout>>48);
         ULONGLONG address=(ULONGLONG)p->PrimaryAddress.QuadPart,physical=0;
+        if(!A830ScanoutFormat(format) || (allocation && !ExtSurfaceValid(srcW,srcH,pitch,allocation->Resource.Size))) {
+            InterlockedIncrement(&ExtInvalid);return STATUS_INVALID_PARAMETER;
+        }
         if(allocation && allocation->Buffer.Mdl) {
+            if(!ExtSurfaceValid(srcW,srcH,pitch,MmGetMdlByteCount(allocation->Buffer.Mdl))) {
+                InterlockedIncrement(&ExtInvalid);return STATUS_INVALID_PARAMETER;
+            }
             physical=allocation->Buffer.Physical;
-        } else {
+        } else if(!allocation || !allocation->Buffer.Cpu) {
+            /* No CPU mapping or MDL: use validated segment backing, as on the primary path.
+               Passing a non-null empty BO prevents the worker's segment fallback. */
             ULONGLONG offset=address;
             if(offset>=A830_SEGMENT_ADDRESS)offset-=A830_SEGMENT_ADDRESS;
-            if(p->PrimarySegment==1 && offset<=A830_SEGMENT_BYTES)physical=a->Memory.Segment.Physical+offset;
+            if(p->PrimarySegment!=1 || offset>A830_SEGMENT_BYTES || !ExtSurfaceValid(srcW,srcH,pitch,A830_SEGMENT_BYTES-offset)) {
+                InterlockedIncrement(&ExtInvalid);return STATUS_INVALID_PARAMETER;
+            }
+            allocation=NULL;
+            physical=a->Memory.Segment.Physical+offset;
         }
+        InterlockedExchange(&a->R7Initial,0);
         PushFrameToExtDp(a,allocation,address,physical,pitch,srcW,srcH,format,presentId);
         return STATUS_SUCCESS;
     }
@@ -700,6 +808,7 @@ static NTSTATUS SetAddress(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEADDRESS *p
         status=QcomGpuScanoutQueue(a,allocation,offset,pitch,address,presentId);
     }
     if(isExt) {
+        InterlockedExchange(&a->R7Initial,0);
         PushFrameToExtDp(a,allocation,address,physical,pitch,srcW,srcH,format,presentId);
     }
     if(NT_SUCCESS(status) && InterlockedExchange(&a->DisplayBlanked,0))A830WakeDisplay(a);
@@ -727,6 +836,7 @@ static NTSTATUS APIENTRY OverlayAddress2(HANDLE adapter,const DXGKARG_SETVIDPNSO
     return Address(adapter,&address);
 }
 static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter,DXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 *p) {
+    if(p->VidPnSourceId==1)InterlockedIncrement(&((A830_ADAPTER *)adapter)->R7Mpo);
     p->OutputFlags.Value=0;
     if(p->VidPnSourceId>1 || (p->PlaneCount && !p->ppPlanes))return STATUS_INVALID_PARAMETER;
     if(!p->PlaneCount)return STATUS_SUCCESS;
@@ -738,19 +848,35 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter,DXGKARG_SETVIDPNSOURCEAD
         pl->OutputFlags.Value=0;
         if(!first)first=pl;
         if(pl->InputFlags.Enabled) {
+            if(p->VidPnSourceId==1 && (active || pl->LayerIndex))return STATUS_INVALID_PARAMETER;
             if(!active || pl->LayerIndex==0)active=pl;
         }
     }
     if(!first)return STATUS_INVALID_PARAMETER;
     if(!active) {
         A830_ADAPTER *a=adapter;
-        if(p->VidPnSourceId==1)return STATUS_SUCCESS;
+        if(p->VidPnSourceId==1) {
+            InterlockedIncrement(&a->R7Blank);
+            /* Before first surface only: the constant layer already satisfies
+               plane disable. Never retire an outstanding pixel-buffer flip. */
+            if(first->LayerIndex==0 && first->PresentId && ReadAcquire(&a->ExtPathActive) &&
+               ReadAcquire(&a->ExtSourceId)==1 && ReadAcquire(&a->PrimarySourceId)==0 &&
+               A830DpuExtIsRunning(a) && ReadAcquire(&a->R7Initial) &&
+               ReadAcquire(&a->VsyncNotificationType)==DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
+                InterlockedExchange64((volatile LONG64 *)&a->ExtScanoutPresentId,(LONG64)first->PresentId);
+                InterlockedIncrement(&a->R7Ack);
+            }
+            return STATUS_SUCCESS;
+        }
         NTSTATUS status=QcomGpuScanoutQueueBlank(a,first->PresentId);
         if(NT_SUCCESS(status))InterlockedExchange(&a->VsyncNotificationType,DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2);
         return status;
     }
     DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane=active;
-    if(!plane->ContextCount || !plane->ppContextData || !plane->ppContextData[0])return STATUS_INVALID_PARAMETER;
+    if(!plane->ContextCount || !plane->ppContextData || !plane->ppContextData[0]) {
+        if(p->VidPnSourceId==1)InterlockedIncrement(&((A830_ADAPTER *)adapter)->R7BadContext);
+        return STATUS_INVALID_PARAMETER;
+    }
     const DXGK_PRIMARYCONTEXTDATA *primary=plane->ppContextData[0];
     DXGKARG_SETVIDPNSOURCEADDRESS address={0};address.VidPnSourceId=p->VidPnSourceId;
     address.PrimarySegment=primary->SegmentId;
@@ -771,7 +897,8 @@ static NTSTATUS APIENTRY OverlayAddress3(HANDLE adapter,DXGKARG_SETVIDPNSOURCEAD
     return status;
 }
 static NTSTATUS APIENTRY OverlayCaps(HANDLE adapter,DXGKARG_GETMULTIPLANEOVERLAYCAPS *p) {
-    UNREFERENCED_PARAMETER(adapter);if(p->VidPnSourceId>1)return STATUS_INVALID_PARAMETER;
+    if(p->VidPnSourceId>1)return STATUS_INVALID_PARAMETER;
+    if(adapter && p->VidPnSourceId==1)InterlockedIncrement(&((A830_ADAPTER *)adapter)->R11Caps1);
     p->MaxPlanes=p->MaxRGBPlanes=1;p->MaxYUVPlanes=0;p->OverlayCaps.Value=0;
     p->OverlayCaps.Shared=1;
     ULONG one=0x3f800000u;RtlCopyMemory(&p->MaxStretchFactor,&one,sizeof(one));
@@ -788,15 +915,15 @@ static NTSTATUS APIENTRY OverlaySupport(HANDLE adapter,DXGKARG_CHECKMULTIPLANEOV
 static NTSTATUS APIENTRY OverlaySupport2(HANDLE adapter,DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT2 *p) {
     UNREFERENCED_PARAMETER(adapter);p->Supported=FALSE;p->ReturnInfo.Value=0;return STATUS_SUCCESS;
 }
-static NTSTATUS APIENTRY OverlaySupport3(HANDLE adapter,DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *p) {
+static NTSTATUS CheckOnePlane(HANDLE adapter,DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *p) {
     A830_ADAPTER *ad=adapter;
     p->Supported=FALSE;p->ReturnInfo.Value=0;
     if(p->PlaneCount==1 && p->ppPlanes && p->ppPlanes[0] &&
        p->ppPlanes[0]->VidPnSourceId<=1 && p->ppPlanes[0]->LayerIndex==0) {
         const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *plane=p->ppPlanes[0];
         const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *a=&plane->PlaneAttributes;
-        LONG sw=a->SrcRect.right-a->SrcRect.left,sh=a->SrcRect.bottom-a->SrcRect.top;
-        LONG dw=a->DstRect.right-a->DstRect.left,dh=a->DstRect.bottom-a->DstRect.top;
+        LONG64 sw=(LONG64)a->SrcRect.right-a->SrcRect.left,sh=(LONG64)a->SrcRect.bottom-a->SrcRect.top;
+        LONG64 dw=(LONG64)a->DstRect.right-a->DstRect.left,dh=(LONG64)a->DstRect.bottom-a->DstRect.top;
         ULONG maxW=(plane->VidPnSourceId==0)?ad->DisplayInfo.Width:3840u;
         ULONG maxH=(plane->VidPnSourceId==0)?ad->DisplayInfo.Height:2400u;
         LONG pw=(LONG)maxW,ph=(LONG)maxH;
@@ -811,16 +938,31 @@ static NTSTATUS APIENTRY OverlaySupport3(HANDLE adapter,DXGKARG_CHECKMULTIPLANEO
                     al->Resource.Size>=(SIZE_T)al->Resource.Pitch*al->Resource.Height &&
                     A830ScanoutFormat(al->Resource.Format) &&
                     (dpu || CompatibleFallbackFormat(al->Resource.Format,(ULONG)ad->DisplayInfo.ColorFormat));
+        } else if(plane->VidPnSourceId==1) {
+            /* A limit is not a mode. No allocation to inspect: require a
+             * pinned SDR path; segment bounds are checked at flip. */
+            ULONGLONG layout=(ULONGLONG)ReadAcquire64(&ad->ExtLayout);
+            pw=(LONG)((layout>>16)&0xffffu);ph=(LONG)((layout>>32)&0xffffu);
+            allocOk=layout && (layout&0xffffu)>=(ULONG)pw*4 && ReadAcquire(&ad->ExtPathActive) &&
+                    ReadAcquire(&ad->ExtSourceId)==1 && A830DpuEnabled(ad);
         }
-        BOOLEAN postOk=TRUE;
+        if(plane->VidPnSourceId==1) {
+            if(a->SrcRect.left || a->SrcRect.top || a->DstRect.left || a->DstRect.top ||
+               a->Flags.VerticalFlip || a->Flags.HorizontalFlip || a->ClipRect.left || a->ClipRect.top ||
+               ((a->ClipRect.right || a->ClipRect.bottom) && (a->ClipRect.right!=pw || a->ClipRect.bottom!=ph)))
+                allocOk=FALSE;
+        }
+        BOOLEAN postOk=p->PostCompositionCount<=1;
         if(p->PostCompositionCount) {
-            if(!p->ppPostComposition)postOk=FALSE;
+            if(!p->ppPostComposition || !postOk)postOk=FALSE;
             else for(UINT i=0;i<p->PostCompositionCount;i++) {
                 const DXGK_MULTIPLANE_OVERLAY_POST_COMPOSITION_WITH_SOURCE *pc=p->ppPostComposition[i];
-                if(!pc){postOk=FALSE;break;}
+                if(!pc || pc->VidPnSourceId!=plane->VidPnSourceId){postOk=FALSE;break;}
                 const DXGK_MULTIPLANE_OVERLAY_POST_COMPOSITION *c=&pc->PostComposition;
-                LONG psw=c->SrcRect.right-c->SrcRect.left,psh=c->SrcRect.bottom-c->SrcRect.top;
-                LONG pdw=c->DstRect.right-c->DstRect.left,pdh=c->DstRect.bottom-c->DstRect.top;
+                LONG64 psw=(LONG64)c->SrcRect.right-c->SrcRect.left,psh=(LONG64)c->SrcRect.bottom-c->SrcRect.top;
+                LONG64 pdw=(LONG64)c->DstRect.right-c->DstRect.left,pdh=(LONG64)c->DstRect.bottom-c->DstRect.top;
+                if(plane->VidPnSourceId==1 && (c->Flags.Value || c->SrcRect.left || c->SrcRect.top ||
+                   c->DstRect.left || c->DstRect.top)){postOk=FALSE;break;}
                 if((c->Rotation!=D3DDDI_ROTATION_IDENTITY && c->Rotation!=0) ||
                    psw!=pw || psh!=ph || pdw!=pw || pdh!=ph){postOk=FALSE;break;}
             }
@@ -829,11 +971,72 @@ static NTSTATUS APIENTRY OverlaySupport3(HANDLE adapter,DXGKARG_CHECKMULTIPLANEO
            (a->Rotation==D3DDDI_ROTATION_IDENTITY || a->Rotation==0) &&
            sw==pw && sh==ph && dw==pw && dh==ph)
             p->Supported=TRUE;
+        /* Per-source verdict. A pair is accepted only if both pass. */
+        InterlockedIncrement(&ad->R11Query[plane->VidPnSourceId]);
+        if(plane->VidPnSourceId==1) {
+            if(!plane->hAllocation)InterlockedIncrement(&ad->R11Null1);
+            if(!plane->hAllocation && p->Supported)InterlockedIncrement(&ad->R12ModeOk);
+            if(p->Supported)InterlockedIncrement(&ad->R11Yes1);
+            else if(!allocOk)InterlockedIncrement(&ad->R11Alloc1);
+            else if(!postOk)InterlockedIncrement(&ad->R11Post1);
+            else if(a->Rotation!=D3DDDI_ROTATION_IDENTITY && a->Rotation!=0)InterlockedIncrement(&ad->R11Rotate1);
+            else InterlockedIncrement(&ad->R11Size1);
+            InterlockedExchange(&ad->R11SrcW,(LONG)sw);InterlockedExchange(&ad->R11SrcH,(LONG)sh);
+            InterlockedExchange(&ad->R11DstW,(LONG)dw);InterlockedExchange(&ad->R11DstH,(LONG)dh);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS APIENTRY OverlaySupport3(HANDLE adapter,DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 *p) {
+    if(!adapter || !p)return STATUS_INVALID_PARAMETER;
+    if(p->PlaneCount==1)return CheckOnePlane(adapter,p);
+    p->Supported=FALSE;p->ReturnInfo.Value=0;
+    if(p->PlaneCount!=2 || !p->ppPlanes)return STATUS_SUCCESS;
+    A830_ADAPTER *ad=adapter;
+    InterlockedIncrement(&ad->R12Pair);
+    /* Shared capability allows a query spanning sources. Never accept
+     * two layers on one output. Plane and post arrays can be permuted. */
+    DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *planes[2]={0};
+    DXGK_MULTIPLANE_OVERLAY_POST_COMPOSITION_WITH_SOURCE *posts[2]={0};
+    for(UINT i=0;i<2;i++) {
+        DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *q=p->ppPlanes[i];
+        if(!q || q->VidPnSourceId>1 || q->LayerIndex || planes[q->VidPnSourceId])return STATUS_SUCCESS;
+        planes[q->VidPnSourceId]=q;
+    }
+    if(p->PostCompositionCount>2 || (p->PostCompositionCount && !p->ppPostComposition))return STATUS_SUCCESS;
+    for(UINT i=0;i<p->PostCompositionCount;i++) {
+        DXGK_MULTIPLANE_OVERLAY_POST_COMPOSITION_WITH_SOURCE *q=p->ppPostComposition[i];
+        if(!q || q->VidPnSourceId>1 || posts[q->VidPnSourceId])return STATUS_SUCCESS;
+        posts[q->VidPnSourceId]=q;
+    }
+    ULONGLONG layout=(ULONGLONG)ReadAcquire64(&ad->ExtLayout);
+    if(!ReadAcquire(&ad->PrimaryPathActive) || ReadAcquire(&ad->PrimarySourceId)!=0 ||
+       !ReadAcquire(&ad->ExtPathActive) || ReadAcquire(&ad->ExtSourceId)!=1 ||
+       !layout || !A830DpuEnabled(ad))return STATUS_SUCCESS;
+    if(planes[1]->hAllocation) {
+        const A830_ALLOCATION *ext=planes[1]->hAllocation;
+        ULONG fmt=ext->Resource.Format;
+        if(fmt!=D3DDDIFMT_A8R8G8B8 && fmt!=D3DDDIFMT_X8R8G8B8 && fmt!=D3DDDIFMT_A8B8G8R8)
+            return STATUS_SUCCESS;
+    }
+    BOOLEAN ok=TRUE;
+    for(UINT s=0;s<2;s++) {
+        DXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 one={0};
+        one.PlaneCount=1;one.ppPlanes=&planes[s];
+        if(posts[s]){one.PostCompositionCount=1;one.ppPostComposition=&posts[s];}
+        CheckOnePlane(adapter,&one);
+        if(!one.Supported)ok=FALSE;
+    }
+    if(ok && layout==(ULONGLONG)ReadAcquire64(&ad->ExtLayout) &&
+       planes[1]->PlaneAttributes.SrcRect.right==(LONG)((layout>>16)&0xffffu) &&
+       planes[1]->PlaneAttributes.SrcRect.bottom==(LONG)((layout>>32)&0xffffu)) {
+        InterlockedIncrement(&ad->R12PairOk);p->Supported=TRUE;
     }
     return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY Visible(HANDLE adapter,const DXGKARG_SETVIDPNSOURCEVISIBILITY *p) {
-    UNREFERENCED_PARAMETER(adapter);
+    if(p->VidPnSourceId==1 || p->VidPnSourceId==D3DDDI_ID_ALL)
+        InterlockedExchange(&((A830_ADAPTER *)adapter)->R7Visible,p->Visible?1:2);
     return p->VidPnSourceId>1 && p->VidPnSourceId!=D3DDDI_ID_ALL?STATUS_INVALID_PARAMETER:STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY Update(HANDLE adapter,const DXGKARG_UPDATEACTIVEVIDPNPRESENTPATH *p) {

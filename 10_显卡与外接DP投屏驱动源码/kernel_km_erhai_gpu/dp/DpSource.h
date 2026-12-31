@@ -165,7 +165,9 @@ class DpSource {
     const auto &h = t.horizontal, &v = t.vertical;
     const uint32_t pixelKhz = t.pixelHz / 1000;
     const DpFraction clock = dpPixelFraction(pixelKhz, vcoDivKhz_);
-    if (!pixelClockOn(clock)) return fail("pixel clock");
+    // Only the DPU bus runs at half rate. Keep MSA, M/N and TU at full pixel rate.
+    const bool wide = h.active == 1920 && v.active == 1080 && h.total == 2200 && v.total == 1125 && pixelKhz == 148500;
+    if (!pixelClockOn(wide ? dpPixelFraction(pixelKhz / 2, vcoDivKhz_) : clock)) return fail("pixel clock");
     wr(DpBlock::Dp, kLink + kLinkLaneMap, 0xe4);
     wr(DpBlock::Dp, kLink + kLinkMainlinkCtrl, rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) | kMainlinkPeripheralFlush);
     wr(DpBlock::Dp, kLink + kLinkMisc, (rd(DpBlock::Dp, kLink + kLinkMisc) & ~kMiscDepth) | kMisc8BitSynchronous);
@@ -174,7 +176,8 @@ class DpSource {
     wr(DpBlock::Dp, kLink + kLinkSync, (v.positiveSync ? 0 : 1u << 31) | uint32_t(v.syncWidth) << 16 |
                                            (h.positiveSync ? 0 : 1u << 15) | h.syncWidth);
     wr(DpBlock::Dp, kLink + kLinkActiveHorVer, uint32_t(v.active) << 16 | h.active);
-    wr(DpBlock::Dp, kP0 + kP0IntfConfig, rd(DpBlock::Dp, kP0 + kP0IntfConfig) & ~kP0WideBus);
+    const uint32_t intf = rd(DpBlock::Dp, kP0 + kP0IntfConfig);
+    wr(DpBlock::Dp, kP0 + kP0IntfConfig, wide ? (intf | kP0WideBus) : (intf & ~kP0WideBus));
     const DpMvidNvid ratio = dpMvidNvid(clock, link.rateKhz);
     wr(DpBlock::Dp, kLink + kLinkMvid, ratio.m);
     wr(DpBlock::Dp, kLink + kLinkNvid, ratio.n);

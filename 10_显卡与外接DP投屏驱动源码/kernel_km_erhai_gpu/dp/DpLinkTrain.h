@@ -245,6 +245,9 @@ struct TrainAttempt {
       result.auxStatus = stopped;
       return DpTrainStatus::AuxError;
     }
+    // A responsive sink may still train at another rate (macOS v1.1.0, 7e6ee045).
+    if (status == DpTrainStatus::AuxError && stopped == DpAuxStatus::Ack)
+      return DpTrainStatus::ClockRecoveryFailed;
     return status;
   }
 };

@@ -79,8 +79,13 @@ struct EdidTile {
 };
 
 struct EdidInfo {
-  // Four base DTDs, up to six per extension, and one entry per supported VIC.
-  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
+  // Keep the hotplug stack bounded: detailed timings plus one byte per supported VIC.
+  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6;
+  static constexpr size_t kMaxVics = 40;
+  uint8_t vics[kMaxVics]{};
+  size_t vicCount = 0;
+  constexpr size_t candidateCount() const { return modeCount + vicCount; }
+  constexpr EdidMode candidate(size_t i) const;
   char manufacturer[4]{};
   uint16_t productCode = 0;
   uint32_t serial = 0;
@@ -160,14 +165,25 @@ inline EdidStatus appendDtd(EdidInfo &info, const uint8_t *dtd)
   return EdidStatus::Ok;
 }
 
-// CTA-861 1080p60, UHD and the CTA equivalents of the four HDMI VICs.
+// CTA-861 progressive RGB rasters. Identical 64:27 timings share their 16:9 raster.
 constexpr DpTiming vicTiming(uint8_t vic)
 {
   switch (vic) {
-    case 16: return {148500, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
-    case 93: return {297000, 3840, 1660, 1276, 88, 2160, 90, 8, 10, true, true};
-    case 94: return {297000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, true, true};
+    case 4: case 69: return {74250, 1280, 370, 110, 40, 720, 30, 5, 5, true, true};
+    case 19: case 68: return {74250, 1280, 700, 440, 40, 720, 30, 5, 5, true, true};
+    case 41: case 70: return {148500, 1280, 700, 440, 40, 720, 30, 5, 5, true, true};
+    case 47: case 71: return {148500, 1280, 370, 110, 40, 720, 30, 5, 5, true, true};
+    case 32: case 72: return {74250, 1920, 830, 638, 44, 1080, 45, 4, 5, true, true};
+    case 33: case 73: return {74250, 1920, 720, 528, 44, 1080, 45, 4, 5, true, true};
+    case 34: case 74: return {74250, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
+    case 31: case 75: return {148500, 1920, 720, 528, 44, 1080, 45, 4, 5, true, true};
+    case 64: case 77: return {297000, 1920, 720, 528, 44, 1080, 45, 4, 5, true, true};
+    case 63: case 78: return {297000, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
+    case 16: case 76: return {148500, 1920, 280, 88, 44, 1080, 45, 4, 5, true, true};
+    case 93: case 103: return {297000, 3840, 1660, 1276, 88, 2160, 90, 8, 10, true, true};
+    case 94: case 104: return {297000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, true, true};
     case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+    case 96: case 106: return {594000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, true, true};
     case 97: case 107: return {594000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
     case 98: return {297000, 4096, 1404, 1020, 88, 2160, 90, 8, 10, true, true};
     default: return {};
@@ -184,8 +200,8 @@ inline EdidStatus appendSvd(EdidInfo &info, uint8_t svd)
   info.vicBits[vic / 32] |= uint32_t{1} << (vic % 32);
   const DpTiming timing = vicTiming(vic);
   if (timing.pixelKhz) {
-    if (info.modeCount == EdidInfo::kMaxModes) return EdidStatus::BadExtension;
-    info.modes[info.modeCount++] = {timing, vic};
+    if (info.vicCount == EdidInfo::kMaxVics) return EdidStatus::BadExtension;
+    info.vics[info.vicCount++] = vic;
   }
   return EdidStatus::Ok;
 }
@@ -326,6 +342,19 @@ inline EdidStatus parseDisplayId(EdidInfo &info, const uint8_t *block)
 }
 
 } // namespace edid_detail
+
+constexpr EdidMode EdidInfo::candidate(size_t i) const
+{
+  if (i < modeCount && i < kMaxModes) return modes[i];
+  if (i < modeCount || i - modeCount >= vicCount || i - modeCount >= kMaxVics) return {};
+  const uint8_t vic = vics[i - modeCount];
+  return {edid_detail::vicTiming(vic), vic};
+}
+static_assert([] {
+  size_t count = 0;
+  for (unsigned i = 1; i < 256; ++i) if (edid_detail::vicTiming(uint8_t(i)).pixelKhz) ++count;
+  return count <= EdidInfo::kMaxVics;
+}());
 
 // Expects exactly the declared blocks, including the base. Clears info on every failure.
 inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)

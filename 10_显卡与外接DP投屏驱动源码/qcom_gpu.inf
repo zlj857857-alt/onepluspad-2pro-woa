@@ -3,7 +3,7 @@ Signature="$WINDOWS NT$"
 Class=Display
 ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
 Provider=%Provider%
-DriverVer=12/26/2026,26.12.26.214
+DriverVer=12/26/2026,26.12.26.225
 CatalogFile=qcom_gpu.cat
 PnpLockdown=1
 [DestinationDirs]

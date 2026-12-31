@@ -103,7 +103,18 @@ void APIENTRY CreateResource(D3D10DDI_HDEVICE h,const D3D10DDIARG_CREATERESOURCE
      UINT rows=data.Height+(planar(r->format)?data.Height/2:0);
      if(rows>0x7ffff000u/data.Pitch){error(d,E_OUTOFMEMORY);return;}data.Size=data.Pitch*rows;
      if(!image_layout(d,r,&data.Pitch,&data.Size))return;
+     A830_PRIMARY_RESOURCE mode{};
      D3DDDI_ALLOCATIONINFO info{};info.pPrivateDriverData=&data;info.PrivateDriverDataSize=sizeof(data);info.Flags.Primary=p->pPrimaryDesc!=nullptr;
+     // A primary belongs to the VidPN source chosen by DXGI, not necessarily source 0.
+     if(p->pPrimaryDesc)info.VidPnSourceId=p->pPrimaryDesc->VidPnSourceId;
+     // The per-resource blob consumed by OpenResource stays at 32 bytes.
+     // Only source 1 passes a longer per-allocation description to the KMD.
+     if(p->pPrimaryDesc && info.VidPnSourceId==1) {
+       mode.Resource=data;mode.VidPnSourceId=1;
+       mode.RefreshRate.Numerator=p->pPrimaryDesc->ModeDesc.RefreshRate.Numerator;
+       mode.RefreshRate.Denominator=p->pPrimaryDesc->ModeDesc.RefreshRate.Denominator;
+       info.pPrivateDriverData=&mode;info.PrivateDriverDataSize=sizeof(mode);
+     }
      D3DDDICB_ALLOCATE a{};a.pPrivateDriverData=&data;a.PrivateDriverDataSize=sizeof(data);a.hResource=rt.handle;a.NumAllocations=1;a.pAllocationInfo=&info;
      HRESULT result=d->callbacks.pfnAllocateCb(d->runtime,&a);
      if(FAILED(result)) {

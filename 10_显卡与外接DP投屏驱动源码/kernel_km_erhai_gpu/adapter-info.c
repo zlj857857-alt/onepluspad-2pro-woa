@@ -239,6 +239,7 @@ NTSTATUS APIENTRY A830Query(HANDLE adapter,const DXGKARG_QUERYADAPTERINFO *q) {
 NTSTATUS APIENTRY A830StandardAllocation(HANDLE adapter,DXGKARG_GETSTANDARDALLOCATIONDRIVERDATA *p) {
 
     A830_RESOURCE r={A830_ABI_VERSION,0,0,0,0,0};UINT *pitch=NULL;
+    A830_PRIMARY_RESOURCE mode={0};UINT size=sizeof(r);
     if(p->StandardAllocationType==D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE && p->pCreateStagingSurfaceData) {
         D3DKMDT_STAGINGSURFACEDATA *s=p->pCreateStagingSurfaceData;
         r.Width=s->Width;r.Height=s->Height;r.Format=D3DDDIFMT_X8R8G8B8;pitch=&s->Pitch;
@@ -248,7 +249,12 @@ NTSTATUS APIENTRY A830StandardAllocation(HANDLE adapter,DXGKARG_GETSTANDARDALLOC
     } else if(p->StandardAllocationType==D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE && p->pCreateSharedPrimarySurfaceData) {
         D3DKMDT_SHAREDPRIMARYSURFACEDATA *s=p->pCreateSharedPrimarySurfaceData;
         if(s->VidPnSourceId>1)return STATUS_INVALID_PARAMETER;
+        if(adapter && s->VidPnSourceId==1)InterlockedIncrement(&((A830_ADAPTER *)adapter)->R8Std);
         r.Width=s->Width;r.Height=s->Height;r.Format=s->Format;
+        if(s->VidPnSourceId==1){
+            r.Flags=A830_RESOURCE_PRIMARY;r.Rotation=D3DDDI_ROTATION_IDENTITY;
+            mode.RefreshRate=s->RefreshRate;mode.VidPnSourceId=1;size=sizeof(mode);
+        }
     } else return STATUS_NOT_SUPPORTED;
     if(adapter &&
         p->StandardAllocationType!=D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE)r.Flags=1;
@@ -266,8 +272,9 @@ NTSTATUS APIENTRY A830StandardAllocation(HANDLE adapter,DXGKARG_GETSTANDARDALLOC
     if(r.Height>limit/r.Pitch)return STATUS_INVALID_PARAMETER;
     r.Size=r.Pitch*r.Height;
 
-    if(p->pAllocationPrivateDriverData && p->AllocationPrivateDriverDataSize<sizeof(r))return STATUS_BUFFER_TOO_SMALL;
-    p->AllocationPrivateDriverDataSize=sizeof(r);p->ResourcePrivateDriverDataSize=0;
-    if(p->pAllocationPrivateDriverData){RtlCopyMemory(p->pAllocationPrivateDriverData,&r,sizeof(r));if(pitch)*pitch=r.Pitch;}
+    if(p->pAllocationPrivateDriverData && p->AllocationPrivateDriverDataSize<size)return STATUS_BUFFER_TOO_SMALL;
+    p->AllocationPrivateDriverDataSize=size;p->ResourcePrivateDriverDataSize=0;
+    mode.Resource=r;
+    if(p->pAllocationPrivateDriverData){RtlCopyMemory(p->pAllocationPrivateDriverData,&mode,size);if(pitch)*pitch=r.Pitch;}
     return STATUS_SUCCESS;
 }
