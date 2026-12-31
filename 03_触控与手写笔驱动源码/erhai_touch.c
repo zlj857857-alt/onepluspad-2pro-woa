@@ -585,8 +585,8 @@ static BOOLEAN NvtApplyPenMode(ERHAI_TOUCH_EXT *ext, UCHAR penType) {
         }
     }
     ext->PenEnabled = FALSE;
-    WriteRegDword(L"PenType", penType);
     WriteRegDword(L"PenScanOk", 0);
+    WriteRegDword(L"PenType", penType);
     return FALSE;
 }
 
@@ -730,6 +730,7 @@ static BOOLEAN NvtDownloadFirmware(ERHAI_TOUCH_EXT *ext) {
     } else {
         WriteRegDword(L"PenMailboxOk", 0);
         ext->PenEnabled = FALSE;
+        WriteRegDword(L"PenScanOk", 0);
     }
 
     WriteRegDword(L"Stage", 100);
@@ -1016,14 +1017,15 @@ static void TouchWorkerThread(PVOID ctx) {
     ULONG hallMode = ReadConfiguredHallLidMode();
     BOOLEAN hallHighInit = (ext->Hall.Regs && ((ext->Hall.Regs[1] & 1u) != 0));
     ext->HallArmed = (hallMode == 2u) || (hallMode == 1u && hallHighInit);
+    ext->LidClosed = ext->HallArmed && ext->Hall.Regs && !hallHighInit;
     WriteRegDword(L"HallInit",  hallHighInit ? 1u : 0u);
+    WriteRegDword(L"LidClosed", ext->LidClosed ? 1u : 0u);
     WriteRegDword(L"HallArmed", ext->HallArmed ? 1u : 0u);
 
     BOOLEAN wasSuspended = FALSE;
     ULONG emptyIrqStreak = 0;
     ext->LastCfgPollMs = NowMs();
     ext->LastInputMs = ext->LastCfgPollMs;
-    WriteRegDword(L"LidClosed", 0);
     WriteRegDword(L"DisplayOff", 0);
     while (!InterlockedCompareExchange(&ext->StopFlag, 0, 0)) {
         BOOLEAN dispOff = (InterlockedCompareExchange(&ext->DisplayOff, 0, 0) != 0);
@@ -1063,7 +1065,7 @@ static void TouchWorkerThread(PVOID ctx) {
             WriteRegDword(L"LidClosed", lidNow ? 1u : 0u);
             if (lidNow) ReleaseAllInputs(ext);
         }
-        if (wasSuspended || InterlockedExchange(&ext->WakeCheckPending, 0)) {
+        if (InterlockedExchange(&ext->WakeCheckPending, 0) || wasSuspended) {
             wasSuspended = FALSE;
             emptyIrqStreak = 0;
             WriteRegDword(L"DisplayOff", 0u);
