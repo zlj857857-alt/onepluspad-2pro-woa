@@ -272,17 +272,7 @@ typedef struct _ERHAI_TOUCH_EXT {
     ULONGLONG      PenLastActiveMs;
     ULONGLONG      LastInputMs;
     ULONGLONG      LastCfgPollMs;
-    ULONGLONG      LastPenDiagMs;
-    ULONG          IrqCount;
-    ULONG          TouchFrames;
-    ULONG          PenFrames;
-    ULONG          PenReleases;
-    ULONG          PenIdFrames;
-    ULONG          PenBadChecksums;
-    ULONG          PenLost;
-    ULONG          LastReportedPenFrames;
-    ULONG          LastReportedPenLost;
-    ULONG          WakeReloads;
+    BOOLEAN        InputReported;  // Drives the empty IRQ backoff only.
 } ERHAI_TOUCH_EXT;
 
 static __inline ULONGLONG ReadCntvct(void) {
@@ -585,8 +575,8 @@ static BOOLEAN NvtApplyPenMode(ERHAI_TOUCH_EXT *ext, UCHAR penType) {
         }
     }
     ext->PenEnabled = FALSE;
-    WriteRegDword(L"PenType", penType);
     WriteRegDword(L"PenScanOk", 0);
+    WriteRegDword(L"PenType", penType);
     return FALSE;
 }
 
@@ -603,7 +593,6 @@ static BOOLEAN NvtCheckFirmwareAlive(ERHAI_TOUCH_EXT *ext) {
 
 static BOOLEAN NvtDownloadFirmware(ERHAI_TOUCH_EXT *ext) {
     static const UCHAR zeros[6] = { 0 };
-    static const UCHAR expected[6] = { 0x15, 0x0E, 0x00, 0x23, 0x65, 0x03 };
     UCHAR id[6] = { 0 };
     UCHAR cascade = 0, state = 0xFF;
     UCHAR info[38] = { 0 };
@@ -616,7 +605,6 @@ static BOOLEAN NvtDownloadFirmware(ERHAI_TOUCH_EXT *ext) {
         { 0x115AF8, 0x00100, 0x00100, 0 }
     };
 
-    WriteRegDword(L"Stage", 10);
     SleepMs(100);
     NvtWord(ext, 0x1FB43E, 0x69, 1);
     SleepMs(5);
@@ -634,8 +622,6 @@ static BOOLEAN NvtDownloadFirmware(ERHAI_TOUCH_EXT *ext) {
         SpiEnd(ext);
     }
 
-    WriteRegDword(L"Trim01", ((ULONG)id[0] << 24) | ((ULONG)id[1] << 16) | ((ULONG)id[2] << 8) | id[3]);
-    WriteRegDword(L"Trim45", ((ULONG)id[4] << 8) | id[5]);
 
     /* 解除单批次 Trim ID 硬编码拦截：仅在 SPI 读回全 0x00 或全 0xFF（总线未通）时拒绝，
        其余批次均放行并由后续芯片硬件 CRC (0x1FC825) 与固件启动握手 (0xA0..0xAF) 做真实校验 */
@@ -644,18 +630,12 @@ static BOOLEAN NvtDownloadFirmware(ERHAI_TOUCH_EXT *ext) {
         if (id[i] != 0x00) allZero = FALSE;
         if (id[i] != 0xFF) allFF = FALSE;
     }
-    BOOLEAN trimExact = (id[0] == expected[0] && id[1] == expected[1] &&
-                         id[3] == expected[3] && id[4] == expected[4] && id[5] == expected[5]);
-    WriteRegDword(L"TrimExact", trimExact ? 1u : 0u);
     if (allZero || allFF) {
-        WriteRegDword(L"Stage", 0xE001);
         return FALSE;
     }
 
     NvtRead(ext, 0x1FB12C, &cascade, 1);
-    WriteRegDword(L"CascadeVal", (ULONG)cascade);
     if (cascade & 1u) {
-        WriteRegDword(L"Stage", 0xE002);
         return FALSE;
     }
 
@@ -670,7 +650,6 @@ static BOOLEAN NvtDownloadFirmware(ERHAI_TOUCH_EXT *ext) {
     }
     NvtWord(ext, 0x1FC825, 0x56, 1);
 
-    WriteRegDword(L"Stage", 20);
     for (ULONG p = 0; p < 4; p++) {
         for (ULONG n = 0; n < parts[p].size; n += 1024) {
             ULONG chunk = parts[p].size - n;
@@ -685,7 +664,6 @@ static BOOLEAN NvtDownloadFirmware(ERHAI_TOUCH_EXT *ext) {
         if (state) SleepMs(1);
     }
     if (state != 0) {
-        WriteRegDword(L"Stage", 0xE003);
         return FALSE;
     }
 
@@ -699,21 +677,16 @@ static BOOLEAN NvtDownloadFirmware(ERHAI_TOUCH_EXT *ext) {
         NvtRead(ext, 0x130960, &state, 1);
         if (state >= 0xA0 && state <= 0xAF) break;
     }
-    WriteRegDword(L"BootState", state);
     if (state < 0xA0 || state > 0xAF) {
-        WriteRegDword(L"Stage", 0xE004);
         return FALSE;
     }
 
     NvtRead(ext, 0x130978, info, sizeof(info));
     if (((ULONG)info[0] + (ULONG)info[1]) != 255u) {
-        WriteRegDword(L"Stage", 0xE005);
         return FALSE;
     }
     ext->BootFwVer = info[0];
     ext->WideCoord = (info[12] == 0xF1);
-    WriteRegDword(L"FwVer", info[0]);
-    WriteRegDword(L"WideCoord", ext->WideCoord ? 1u : 0u);
     SleepMs(35);
 
     /* 开启手写笔邮箱 (0x017b) 并配置目标笔型扫描模式 */
@@ -725,14 +698,12 @@ static BOOLEAN NvtDownloadFirmware(ERHAI_TOUCH_EXT *ext) {
         if (state == 0) break;
     }
     if (state == 0) {
-        WriteRegDword(L"PenMailboxOk", 1);
         NvtApplyPenMode(ext, ext->PenType);
     } else {
-        WriteRegDword(L"PenMailboxOk", 0);
         ext->PenEnabled = FALSE;
+        WriteRegDword(L"PenScanOk", 0);
     }
 
-    WriteRegDword(L"Stage", 100);
     return TRUE;
 }
 
@@ -777,7 +748,7 @@ static void SubmitTouchFrame(ERHAI_TOUCH_EXT *ext, const CONTACT_STATE cur[MAX_C
     }
 
     RtlCopyMemory(ext->Prev, cur, sizeof(ext->Prev));
-    ext->TouchFrames++;
+    ext->InputReported = TRUE;
     ext->LastInputMs = NowMs();
 }
 
@@ -799,7 +770,6 @@ static void SubmitPenRelease(ERHAI_TOUCH_EXT *ext) {
         ExNotifyCallback(ext->BoostCb, NULL, NULL);
     }
     ext->PenPrev.Active = FALSE;
-    ext->PenReleases++;
 }
 
 static void ReleaseTouchOnly(ERHAI_TOUCH_EXT *ext) {
@@ -814,18 +784,11 @@ static void ProcessPenBlock(ERHAI_TOUCH_EXT *ext, const UCHAR *p) {
         return;
     }
     /* 仅格式 0x01 携带坐标压感；0xF0(Pen ID) 等控制帧静默忽略，彻底防止断笔 */
-    if (p[0] == 0xF0) {
-        ext->PenIdFrames++;
-        return;
-    }
     if (p[0] != 0x01) return;
 
     UCHAR sum = 0;
     for (int i = 0; i < 14; i++) sum = (UCHAR)(sum + p[i]);
-    if (sum != 0) {
-        ext->PenBadChecksums++;
-        return;
-    }
+    if (sum != 0) return;
 
     int sx = ((int)p[1] << 8) | p[2];
     int sy = ((int)p[3] << 8) | p[4];
@@ -887,7 +850,7 @@ static void ProcessPenBlock(ERHAI_TOUCH_EXT *ext, const UCHAR *p) {
     ext->PenPrev.Active = TRUE;
     ext->PenPrev.X      = rpt.X;
     ext->PenPrev.Y      = rpt.Y;
-    ext->PenFrames++;
+    ext->InputReported = TRUE;
     ext->LastInputMs    = NowMs();
 }
 
@@ -917,7 +880,6 @@ static void ProcessTouchIrq(ERHAI_TOUCH_EXT *ext) {
     if (recovery) {
         ReleaseAllInputs(ext);
         if (NvtDownloadFirmware(ext)) {
-            ext->WakeReloads++;
             ArmTouchIrq(ext);
         }
         return;
@@ -973,8 +935,6 @@ static void TouchWorkerThread(PVOID ctx) {
 
     ext->PenType = ReadConfiguredPenType();
     ext->PalmRejection = ReadConfiguredPalmRejection();
-    WriteRegDword(L"Stage", 1);
-    WriteRegDword(L"PalmRejection", ext->PalmRejection ? 1u : 0u);
 
     BOOLEAN ok = PinOpen(&ext->Irq, GPIO_IRQ);
     for (ULONG i = 0; ok && i < 4; i++) {
@@ -982,11 +942,8 @@ static void TouchWorkerThread(PVOID ctx) {
     }
     (VOID)PinOpen(&ext->Hall, GPIO_HALL_LID); /* 只读不改配置，兜底合盖霍尔 */
     if (!ok) {
-        WriteRegDword(L"Stage", 0xE000);
         goto cleanup;
     }
-    WriteRegDword(L"OrigCtl48",  ext->Bus[0].OrigCtl);
-    WriteRegDword(L"OrigCtl162", ext->Irq.OrigCtl);
 
     for (ULONG i = 0; i < 4; i++) {
         PinConfigure(&ext->Bus[i], (i % 2) ? 1u : 2u, FALSE);
@@ -1016,15 +973,14 @@ static void TouchWorkerThread(PVOID ctx) {
     ULONG hallMode = ReadConfiguredHallLidMode();
     BOOLEAN hallHighInit = (ext->Hall.Regs && ((ext->Hall.Regs[1] & 1u) != 0));
     ext->HallArmed = (hallMode == 2u) || (hallMode == 1u && hallHighInit);
-    WriteRegDword(L"HallInit",  hallHighInit ? 1u : 0u);
+    ext->LidClosed = ext->HallArmed && ext->Hall.Regs && !hallHighInit;
+    WriteRegDword(L"LidClosed", ext->LidClosed ? 1u : 0u);
     WriteRegDword(L"HallArmed", ext->HallArmed ? 1u : 0u);
 
     BOOLEAN wasSuspended = FALSE;
     ULONG emptyIrqStreak = 0;
     ext->LastCfgPollMs = NowMs();
     ext->LastInputMs = ext->LastCfgPollMs;
-    WriteRegDword(L"LidClosed", 0);
-    WriteRegDword(L"DisplayOff", 0);
     while (!InterlockedCompareExchange(&ext->StopFlag, 0, 0)) {
         BOOLEAN dispOff = (InterlockedCompareExchange(&ext->DisplayOff, 0, 0) != 0);
         BOOLEAN devSusp = (InterlockedCompareExchange(&ext->Suspended, 0, 0) != 0);
@@ -1033,7 +989,6 @@ static void TouchWorkerThread(PVOID ctx) {
                 ReleaseAllInputs(ext);
                 wasSuspended = TRUE;
                 emptyIrqStreak = 0;
-                WriteRegDword(L"DisplayOff", dispOff ? 1u : 0u);
             }
             /* 息屏或系统挂起期间完全停止 SPI 扫描，100ms 轻休眠实现 0% CPU 占用 */
             SleepMs(100);
@@ -1063,20 +1018,16 @@ static void TouchWorkerThread(PVOID ctx) {
             WriteRegDword(L"LidClosed", lidNow ? 1u : 0u);
             if (lidNow) ReleaseAllInputs(ext);
         }
-        if (wasSuspended || InterlockedExchange(&ext->WakeCheckPending, 0)) {
+        if (InterlockedExchange(&ext->WakeCheckPending, 0) || wasSuspended) {
             wasSuspended = FALSE;
             emptyIrqStreak = 0;
-            WriteRegDword(L"DisplayOff", 0u);
             SleepMs(120); /* 等待面板恢复供电与共享 RESET_N 稳定 */
             if (!InterlockedCompareExchange(&ext->StopFlag, 0, 0) &&
                 !InterlockedCompareExchange(&ext->Suspended, 0, 0) &&
                 !InterlockedCompareExchange(&ext->DisplayOff, 0, 0)) {
                 if (!NvtCheckFirmwareAlive(ext)) {
                     ReleaseAllInputs(ext);
-                    if (NvtDownloadFirmware(ext)) {
-                        ext->WakeReloads++;
-                        WriteRegDword(L"WakeReloads", ext->WakeReloads);
-                    }
+                    (void)NvtDownloadFirmware(ext);
                 }
                 ArmTouchIrq(ext);
             }
@@ -1086,7 +1037,6 @@ static void TouchWorkerThread(PVOID ctx) {
         /* 对齐上游 v0.16.0 PenRange::expire：若笔离屏且 0xFF 释放帧丢失，100ms 后强制释放笔尖与防误触 */
         if (ext->PenPrev.Active && ext->PenLastActiveMs && (now - ext->PenLastActiveMs) >= PEN_GONE_MS) {
             SubmitPenRelease(ext);
-            ext->PenLost++;
         }
         if (now - ext->LastCfgPollMs >= 500ULL) {
             ext->LastCfgPollMs = now;
@@ -1097,25 +1047,13 @@ static void TouchWorkerThread(PVOID ctx) {
                 NvtApplyPenMode(ext, wantPen);
             }
             ext->PalmRejection = ReadConfiguredPalmRejection();
-            if ((ext->PenFrames != ext->LastReportedPenFrames || ext->PenLost != ext->LastReportedPenLost) &&
-                (now - ext->LastPenDiagMs >= 1000ULL)) {
-                ext->LastPenDiagMs = now;
-                ext->LastReportedPenFrames = ext->PenFrames;
-                ext->LastReportedPenLost = ext->PenLost;
-                WriteRegDword(L"PenFrames", ext->PenFrames);
-                WriteRegDword(L"PenReleases", ext->PenReleases);
-                WriteRegDword(L"PenIdFrames", ext->PenIdFrames);
-                WriteRegDword(L"PenBadChecksums", ext->PenBadChecksums);
-                WriteRegDword(L"PenLost", ext->PenLost);
-            }
         }
         if (!ext->LidClosed && (ext->Irq.Regs[3] & 1u)) {
             ext->Irq.Regs[3] = 0;
             __asm__ volatile("dsb sy" ::: "memory");
-            ext->IrqCount++;
-            ULONG prevFrames = ext->TouchFrames + ext->PenFrames;
+            ext->InputReported = FALSE;
             ProcessTouchIrq(ext);
-            if ((ext->TouchFrames + ext->PenFrames) != prevFrames) {
+            if (ext->InputReported) {
                 emptyIrqStreak = 0;
             } else {
                 if (emptyIrqStreak < 1000u) emptyIrqStreak++;
@@ -1198,11 +1136,9 @@ static NTSTATUS StartTouchDevice(ERHAI_TOUCH_EXT *ext) {
     cfg.EvtVhfAsyncOperationGetFeature = EvtVhfGetFeature;
 
     NTSTATUS st = VhfCreate(&cfg, &ext->VhfHandle);
-    WriteRegDword(L"VhfCreateStatus", (ULONG)st);
     if (!NT_SUCCESS(st)) return st;
 
     st = VhfStart(ext->VhfHandle);
-    WriteRegDword(L"VhfStartStatus", (ULONG)st);
     if (!NT_SUCCESS(st)) {
         VhfDelete(ext->VhfHandle, TRUE);
         ext->VhfHandle = NULL;
@@ -1387,6 +1323,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath) 
     DriverObject->MajorFunction[IRP_MJ_POWER] = DispatchPower;
     DriverObject->DriverExtension->AddDevice  = AddDevice;
     DriverObject->DriverUnload                = DriverUnload;
-    WriteRegDword(L"DriverEntry", 2);
     return STATUS_SUCCESS;
 }
