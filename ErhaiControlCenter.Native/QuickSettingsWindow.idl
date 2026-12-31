@@ -1,0 +1,8 @@
+namespace ErhaiControlCenterNative
+{
+    [default_interface]
+    runtimeclass QuickSettingsWindow : Microsoft.UI.Xaml.Window
+    {
+        QuickSettingsWindow();
+    }
+}

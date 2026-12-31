@@ -1,0 +1,67 @@
+<Application
+    x:Class="ErhaiControlCenterNative.App"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:controls="using:Microsoft.UI.Xaml.Controls">
+    <Application.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="CpuTrendBrush" Color="#0071DB" />
+                    <SolidColorBrush x:Key="MemoryTrendBrush" Color="#19823D" />
+                    <SolidColorBrush x:Key="DownloadTrendBrush" Color="#007F99" />
+                    <SolidColorBrush x:Key="UploadTrendBrush" Color="#8054C8" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="CpuTrendBrush" Color="#65AEFF" />
+                    <SolidColorBrush x:Key="MemoryTrendBrush" Color="#58CE83" />
+                    <SolidColorBrush x:Key="DownloadTrendBrush" Color="#4BD8ED" />
+                    <SolidColorBrush x:Key="UploadTrendBrush" Color="#C4A4FF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="CpuTrendBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="MemoryTrendBrush" Color="{ThemeResource SystemColorHotlightColor}" />
+                    <SolidColorBrush x:Key="DownloadTrendBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                    <SolidColorBrush x:Key="UploadTrendBrush" Color="{ThemeResource SystemColorHotlightColor}" />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary.MergedDictionaries>
+                <controls:XamlControlsResources />
+            </ResourceDictionary.MergedDictionaries>
+            <Style x:Key="SettingsCard" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="8" />
+                <Setter Property="Padding" Value="16,12" />
+            </Style>
+            <Style x:Key="MonitorCard" TargetType="Border" BasedOn="{StaticResource SettingsCard}">
+                <Setter Property="Padding" Value="10,8" />
+            </Style>
+            <Style x:Key="SupportingText" TargetType="TextBlock">
+                <Setter Property="Foreground" Value="{ThemeResource TextFillColorSecondaryBrush}" />
+                <Setter Property="TextWrapping" Value="Wrap" />
+            </Style>
+            <Style x:Key="TrendLine" TargetType="Path">
+                <Setter Property="StrokeThickness" Value="1.25" />
+                <Setter Property="StrokeStartLineCap" Value="Round" />
+                <Setter Property="StrokeEndLineCap" Value="Round" />
+            </Style>
+            <Style x:Key="TrendArea" TargetType="Path">
+                <Setter Property="Opacity" Value="0.14" />
+            </Style>
+            <Style x:Key="DeviceBadge" TargetType="Border">
+                <Setter Property="Width" Value="32" />
+                <Setter Property="Height" Value="32" />
+                <Setter Property="CornerRadius" Value="6" />
+                <Setter Property="VerticalAlignment" Value="Center" />
+                <Setter Property="Background" Value="{ThemeResource SubtleFillColorSecondaryBrush}" />
+            </Style>
+            <Style x:Key="DeviceIcon" TargetType="FontIcon">
+                <Setter Property="FontFamily" Value="Segoe Fluent Icons" />
+                <Setter Property="FontSize" Value="16" />
+                <Setter Property="Foreground" Value="{ThemeResource AccentTextFillColorPrimaryBrush}" />
+            </Style>
+        </ResourceDictionary>
+    </Application.Resources>
+</Application>

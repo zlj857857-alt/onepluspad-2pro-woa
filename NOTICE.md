@@ -13,6 +13,7 @@
 | Mu / 派生 UEFI 基础 | UEFI 引导固件 | BSD-2-Clause-Patent | 许可证全文见 [Mu-UEFI-BSD-2-Clause-Patent.txt](LICENSES/Mu-UEFI-BSD-2-Clause-Patent.txt)，原始版权声明须随二进制一并保留 |
 | Mesa · Turnip | Adreno 830 的 Vulkan 驱动 | MIT | 随驱动套件分发 |
 | Mesa · Zink | 通过 Vulkan 提供 OpenGL | MIT | 随驱动套件分发 |
+| Font Awesome Free 的 Sliders 图标 | Erhai 原生控制中心托盘图标 | [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) | © Fonticons, Inc. · [原图](https://fontawesome.com/icons/sliders?f=classic&s=solid)，按托盘主题调整颜色并转换为 ICO |
 
 ## 商标
 

@@ -1,0 +1,116 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Release|ARM64">
+      <Configuration>Release</Configuration>
+      <Platform>ARM64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{1BB2C5FF-F234-46A5-BBE3-9D72DB787179}</ProjectGuid>
+    <RootNamespace>ErhaiControlCenterNative</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformMinVersion>10.0.22621.0</WindowsTargetPlatformMinVersion>
+    <RestoreProjectStyle>PackageReference</RestoreProjectStyle>
+    <NuGetTargetMoniker>native,Version=v0.0</NuGetTargetMoniker>
+    <AppxPackage>false</AppxPackage>
+    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
+    <WindowsAppSdkBootstrapInitialize>true</WindowsAppSdkBootstrapInitialize>
+    <WindowsAppSdkBootstrapAutoInitializeOptions_OnNoMatch_ShowUI>true</WindowsAppSdkBootstrapAutoInitializeOptions_OnNoMatch_ShowUI>
+    <UseWinUI>true</UseWinUI>
+    <AppContainerApplication>false</AppContainerApplication>
+    <EnableWin32Codegen>true</EnableWin32Codegen>
+    <CppWinRTOptimized>true</CppWinRTOptimized>
+    <CppWinRTRootNamespaceAutoMerge>true</CppWinRTRootNamespaceAutoMerge>
+    <PreferredToolArchitecture>x64</PreferredToolArchitecture>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <PropertyGroup>
+    <TargetName>ErhaiControlCenter.Native</TargetName>
+    <OutDir>$(MSBuildProjectDirectory)\bin\$(Platform)\$(Configuration)\</OutDir>
+    <IntDir>$(MSBuildProjectDirectory)\obj\$(Platform)\$(Configuration)\</IntDir>
+    <IntermediateOutputPath>$(IntDir)</IntermediateOutputPath>
+    <XamlGeneratedOutputPath>$(IntDir)</XamlGeneratedOutputPath>
+    <XamlLocalAssembly>$(IntDir)Merged\$(RootNamespace).winmd</XamlLocalAssembly>
+    <XamlMetaDataProviderIdl>$(IntDir)XamlMetaDataProvider.idl</XamlMetaDataProviderIdl>
+    <XamlMetaDataProviderCpp>$(IntDir)XamlMetaDataProvider.cpp</XamlMetaDataProviderCpp>
+    <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+      <ExceptionHandling>Sync</ExceptionHandling>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PrecompiledHeaderFile>pch.h</PrecompiledHeaderFile>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory);$(MSBuildProjectDirectory)\Hardware;$(XamlGeneratedOutputPath);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>WIN32_LEAN_AND_MEAN;NOMINMAX;DISABLE_XAML_GENERATED_MAIN;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
+      <WarningLevel>Level4</WarningLevel>
+      <FunctionLevelLinking>true</FunctionLevelLinking>
+    </ClCompile>
+    <Link>
+      <SubSystem>Windows</SubSystem>
+      <AdditionalDependencies>user32.lib;gdi32.lib;shell32.lib;ole32.lib;oleaut32.lib;advapi32.lib;uxtheme.lib;dwmapi.lib;comctl32.lib;comdlg32.lib;setupapi.lib;cfgmgr32.lib;iphlpapi.lib;powrprof.lib;wbemuuid.lib;windowsapp.lib;shlwapi.lib;shcore.lib;magnification.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Windows.CppWinRT" Version="2.0.250303.1" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.0.12" />
+    <PackageReference Include="Microsoft.WindowsAppSDK.Runtime" Version="2.0.1" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3719.77" GeneratePathProperty="true" ExcludeAssets="all" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.4654" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="$(PkgMicrosoft_Web_WebView2)\lib\Microsoft.Web.WebView2.Core.winmd">
+      <IsWinMDFile>true</IsWinMDFile>
+      <Private>false</Private>
+    </Reference>
+    <ClCompile Include="*.cpp;UI\**\*.cpp;Hardware\*.cpp" Exclude="XamlMetaDataProvider.cpp" />
+    <ClCompile Include="$(XamlGeneratedOutputPath)XamlTypeInfo.g.cpp">
+      <ForcedIncludeFiles>pch.h;QuickSettingsWindow.xaml.h;%(ForcedIncludeFiles)</ForcedIncludeFiles>
+    </ClCompile>
+    <ClCompile Include="$(XamlGeneratedOutputPath)XamlTypeInfo.Impl.g.cpp" />
+    <ClInclude Include="*.h;UI\**\*.h;Hardware\*.h" />
+    <Midl Include="*.idl;UI\**\*.idl" Exclude="XamlMetaDataProvider.idl" />
+    <ApplicationDefinition Include="App.xaml" Condition="Exists('App.xaml')" />
+    <Page Include="*.xaml;UI\**\*.xaml" Exclude="App.xaml" />
+    <Manifest Include="app.manifest" />
+    <Image Include="Assets\*.ico">
+      <DeploymentContent>true</DeploymentContent>
+      <Link>Assets\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Image>
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="DeduplicateWindowsAppRuntimeAutoInitializer" BeforeTargets="WarnCompileDuplicatedFilename">
+    <ItemGroup>
+      <_RuntimeInitializer Include="@(ClCompile)"
+                           Condition="'%(ClCompile.Filename)%(ClCompile.Extension)' == 'WindowsAppRuntimeAutoInitializer.cpp'" />
+    </ItemGroup>
+    <RemoveDuplicates Inputs="@(_RuntimeInitializer)">
+      <Output TaskParameter="Filtered" ItemName="_UniqueRuntimeInitializer" />
+    </RemoveDuplicates>
+    <ItemGroup>
+      <ClCompile Remove="@(_RuntimeInitializer)" />
+      <ClCompile Include="@(_UniqueRuntimeInitializer)" />
+    </ItemGroup>
+  </Target>
+  <Target Name="CompileNativeXaml" BeforeTargets="ClCompile"
+          DependsOnTargets="ResolveReferences;MarkupCompilePass1;MarkupCompilePass2">
+    <Copy SourceFiles="@(_GeneratedXbfFiles)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(Image)" DestinationFolder="$(OutDir)Assets" SkipUnchangedFiles="true" />
+  </Target>
+</Project>

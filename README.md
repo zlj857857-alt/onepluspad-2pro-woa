@@ -165,6 +165,7 @@
 | | [`08_WiFi无线网卡驱动源码/`](08_WiFi无线网卡驱动源码/) | `qcom_wlan` | WCN7861 Wi-Fi 7 无线网卡驱动 |
 | | [`09_蓝牙驱动源码/`](09_蓝牙驱动源码/) | `qcom_bt` | WCN7861 蓝牙 UART 驱动 |
 | | [`16_前后摄像头驱动源码/`](16_前后摄像头驱动源码/) | `qcom_cam` | SC1300CS / SC820CS 前后摄像头驱动 |
+| **用户态工具** | [`ErhaiControlCenter.Native/`](ErhaiControlCenter.Native/README.md) | `ErhaiControlCenter.Native` | WinUI 3 托盘控制中心，提供硬件监控、显示设置和外设控制 |
 
 ---
 
