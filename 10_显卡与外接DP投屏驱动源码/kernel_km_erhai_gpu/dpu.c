@@ -742,8 +742,8 @@ static ULONG DpuCursorProgram(A830_DPU *d,BOOLEAN forceHide) {
     ULONG pitch=d->CursorPitch;
 
     if(!forceHide && d->CursorVisible && d->CursorHasShape && d->CursorW && d->CursorH && bufPa && bufPa<=MAXULONG) {
-        LONG px=d->CursorX-d->CursorHotX;
-        LONG py=d->CursorY-d->CursorHotY;
+        LONG px=d->CursorX;
+        LONG py=d->CursorY;
         LONG l=px,t=py,r=px+(LONG)d->CursorW,b=py+(LONG)d->CursorH;
         if(l<0)l=0; if(t<0)t=0;
         if(r>(LONG)panW)r=(LONG)panW; if(b>(LONG)panH)b=(LONG)panH;
@@ -1488,6 +1488,11 @@ NTSTATUS A830DpuSetPointerShape(PVOID context,const DXGKARG_SETPOINTERSHAPE *p) 
     A830WakeDisplay(a);
     return STATUS_SUCCESS;
 }
+static LONG CursorOrigin(LONG origin,LONG hot,ULONG source,ULONG panel) {
+    if(!source || source==panel)return origin;
+    return (LONG)((((LONGLONG)origin+hot)*panel)/source-hot);
+}
+
 NTSTATUS A830DpuSetPointerPosition(PVOID context,const DXGKARG_SETPOINTERPOSITION *p) {
     A830_ADAPTER *a=(A830_ADAPTER *)context;
     A830_DPU *d=a->Dpu;
@@ -1499,8 +1504,10 @@ NTSTATUS A830DpuSetPointerPosition(PVOID context,const DXGKARG_SETPOINTERPOSITIO
         ULONG sw=(ULONG)ReadAcquire(&a->SourceWidth),sh=(ULONG)ReadAcquire(&a->SourceHeight);
         if(!sw || sw>a->DisplayInfo.Width)sw=a->DisplayInfo.Width;
         if(!sh || sh>a->DisplayInfo.Height)sh=a->DisplayInfo.Height;
-        d->CursorX=(LONG)((LONGLONG)p->X*a->DisplayInfo.Width/sw);
-        d->CursorY=(LONG)((LONGLONG)p->Y*a->DisplayInfo.Height/sh);
+        /* DXGKARG_SETPOINTERPOSITION gives the image origin. For a scaled
+           source only the hotspot position scales, not the cursor bitmap. */
+        d->CursorX=CursorOrigin(p->X,d->CursorHotX,sw,a->DisplayInfo.Width);
+        d->CursorY=CursorOrigin(p->Y,d->CursorHotY,sh,a->DisplayInfo.Height);
     }
     InterlockedExchange(&d->CursorDirty,1);
     InterlockedExchange(&d->Kick,1);
