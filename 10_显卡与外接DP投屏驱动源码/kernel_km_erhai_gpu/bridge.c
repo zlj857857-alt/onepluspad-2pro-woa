@@ -124,6 +124,165 @@ static VOID MarkDeferred(A830_BRIDGE *g,A830_CLIENT *c,ULONG slot,BOOLEAN import
     if(GpuDeferFree(&c->Deferred,slot,imported,fence)){InterlockedIncrement(&g->DeferredPending);QueueClientDeferred(g,c);}
     if(g->Adapter)A830WakeDisplay(g->Adapter);
 }
+/* NV12_POOL_BEGIN
+ * Private to the bridge. All slot operations run with Bridge.Lock held.
+ * Only the shared NV12 allocation path uses this allocator. The permanent BO
+ * owns the contiguous allocation. A loan has a distinct short MDL, and only
+ * that MDL may be visible to WDDM. No GPU_BO or client ABI changes.
+ */
+#define NV12_RESERVE_MAX 16u
+#define NV12_SLOT_BYTES (4u*1024u*1024u)
+#define NV12_MAX_PA 0xdfffffffULL
+typedef struct {
+    GPU_BO Owner;
+    GPU_BO *Client;
+    PMDL View;
+    BOOLEAN Retiring;
+} NV12_SLOT;
+typedef struct {
+    ULONG Version,Requested,Obtained,Owned,InUse,Peak,Loans,Returns;
+    ULONG MissFull,TooLarge,MdlFailures,ReserveFailures,Fallbacks,FallbackFailures,Retired,BadReturn;
+} NV12_STATS;
+typedef struct {
+    NV12_SLOT Slot[NV12_RESERVE_MAX];
+    NV12_STATS Stats;
+    BOOLEAN Attached;
+} NV12_RESERVE;
+static NV12_RESERVE Nv12Pool;
+
+static VOID Nv12ReleaseOwner(NV12_SLOT *slot) {
+    if(!slot->Owner.Mdl || slot->View)return;
+    /* GpuAllocateContiguous builds this descriptor with IoAllocateMdl. */
+    IoFreeMdl(slot->Owner.Mdl);
+    MmFreeContiguousMemory(slot->Owner.Cpu);
+    RtlZeroMemory(slot,sizeof(*slot));
+    --Nv12Pool.Stats.Owned;
+    ++Nv12Pool.Stats.Retired;
+}
+static VOID Nv12StopLocked(VOID) {
+    Nv12Pool.Attached=FALSE;
+    for(ULONG i=0;i<NV12_RESERVE_MAX;i++) {
+        NV12_SLOT *slot=Nv12Pool.Slot+i;
+        if(slot->View)slot->Retiring=TRUE;
+        else Nv12ReleaseOwner(slot);
+    }
+}
+static VOID Nv12StartLocked(ULONG request) {
+    if(Nv12Pool.Attached)return;
+    NV12_STATS *st=&Nv12Pool.Stats;
+    st->Version=1;
+    st->Requested=request<=NV12_RESERVE_MAX?request:0;
+    st->Obtained=0;
+    Nv12Pool.Attached=TRUE;
+    /* Surviving loans count against the budget. They retire on return,
+       never becoming available to a new adapter generation. */
+    for(ULONG i=0;i<NV12_RESERVE_MAX && st->Owned<st->Requested;i++) {
+        NV12_SLOT *slot=Nv12Pool.Slot+i;
+        if(slot->Owner.Mdl)continue;
+        NTSTATUS status=GpuAllocateContiguous(&slot->Owner,NV12_SLOT_BYTES,MmWriteCombined,NV12_MAX_PA,0);
+        if(!NT_SUCCESS(status)) {
+            ++st->ReserveFailures;
+            break; /* No retries on the display startup path. */
+        }
+        ++st->Owned;
+        ++st->Obtained;
+    }
+}
+static NTSTATUS Nv12AllocateLocked(GPU_BO *bo,ULONG size) {
+    NV12_STATS *st=&Nv12Pool.Stats;
+    if(Nv12Pool.Attached && st->Requested && size) {
+        if(size>NV12_SLOT_BYTES)++st->TooLarge;
+        else {
+            ULONG i;
+            for(i=0;i<NV12_RESERVE_MAX;i++) {
+                NV12_SLOT *slot=Nv12Pool.Slot+i;
+                if(!slot->Owner.Mdl || slot->Retiring || slot->View)continue;
+                const ULONG rounded=(size+PAGE_SIZE-1u)&~(PAGE_SIZE-1u);
+                PMDL view=IoAllocateMdl(slot->Owner.Cpu,rounded,FALSE,FALSE,NULL);
+                if(!view){++st->MdlFailures;break;}
+                MmBuildMdlForNonPagedPool(view);
+                RtlZeroMemory(bo,sizeof(*bo));
+                bo->Mdl=view;
+                bo->Cpu=slot->Owner.Cpu;
+                bo->Physical=slot->Owner.Physical;
+                bo->Size=rounded;
+                bo->Contiguous=TRUE;
+                RtlZeroMemory(bo->Cpu,rounded);
+                KeMemoryBarrier();
+                slot->Client=bo;
+                slot->View=view;
+                ++st->Loans;
+                if(++st->InUse>st->Peak)st->Peak=st->InUse;
+                return STATUS_SUCCESS;
+            }
+            if(i==NV12_RESERVE_MAX)++st->MissFull;
+        }
+    }
+    ++st->Fallbacks;
+    NTSTATUS result=GpuAllocateContiguous(bo,size,MmWriteCombined,NV12_MAX_PA,0);
+    if(!NT_SUCCESS(result))++st->FallbackFailures;
+    return result;
+}
+/* TRUE means this allocation belongs to the pool and must never reach
+   GpuFree as an independent allocation. Never unlock the owner's pages. */
+static BOOLEAN Nv12ReturnLocked(GPU_BO *bo) {
+    if(!Nv12Pool.Stats.Owned)return FALSE;
+    for(ULONG i=0;i<NV12_RESERVE_MAX;i++) {
+        NV12_SLOT *slot=Nv12Pool.Slot+i;
+        if(!slot->Owner.Mdl)continue;
+        if(slot->Client!=bo && slot->Owner.Cpu!=bo->Cpu &&
+           slot->Owner.Mdl!=bo->Mdl && (!slot->View || slot->View!=bo->Mdl))continue;
+        if(!slot->View || slot->View!=bo->Mdl || slot->Owner.Cpu!=bo->Cpu ||
+           slot->Client!=bo || slot->Owner.Physical!=bo->Physical) {
+            ++Nv12Pool.Stats.BadReturn;
+            return TRUE; /* Fail closed: never free a suspected alias. */
+        }
+        IoFreeMdl(slot->View);
+        slot->View=NULL;
+        slot->Client=NULL;
+        RtlZeroMemory(bo,sizeof(*bo));
+        --Nv12Pool.Stats.InUse;
+        ++Nv12Pool.Stats.Returns;
+        if(slot->Retiring || !Nv12Pool.Attached)Nv12ReleaseOwner(slot);
+        return TRUE;
+    }
+    return FALSE;
+}
+static VOID SharedBufferFreeLocked(GPU_BO *bo) {
+    if(!Nv12ReturnLocked(bo) && !A830ScanoutFree(Bridge.Adapter,bo))GpuFree(bo);
+}
+/* NV12_POOL_END */
+
+static ULONG Nv12ReadBudget(PDRIVER_OBJECT driver) {
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL)return 0;
+    HANDLE key;
+    if(!NT_SUCCESS(IoOpenDriverRegistryKey(driver,DriverRegKeyParameters,KEY_QUERY_VALUE,0,&key)))return 0;
+    ULONG data[(sizeof(KEY_VALUE_PARTIAL_INFORMATION)+sizeof(ULONG)+3u)/4u],len=0,n=0;
+    PKEY_VALUE_PARTIAL_INFORMATION info=(PVOID)data;
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name,L"ErhaiNv12Slots");
+    if(NT_SUCCESS(ZwQueryValueKey(key,&name,KeyValuePartialInformation,data,sizeof(data),&len)) &&
+       info->Type==REG_DWORD && info->DataLength==sizeof(ULONG))RtlCopyMemory(&n,info->Data,sizeof(n));
+    ZwClose(key);
+    return n<=NV12_RESERVE_MAX?n:0;
+}
+
+/* Called by the passive governor thread, outside all rundown protection.
+   Never issue registry writes on a render, memory allocation or release path. */
+static VOID Nv12PublishStats(VOID) {
+    static NV12_STATS last;
+    NV12_STATS current;
+    LARGE_INTEGER zero;
+    zero.QuadPart=0;
+    if(KeGetCurrentIrql()!=PASSIVE_LEVEL ||
+       KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,&zero)!=STATUS_SUCCESS)return;
+    current=Nv12Pool.Stats;
+    KeReleaseMutex(&Bridge.Lock,FALSE);
+    if(!current.Version || RtlCompareMemory(&current,&last,sizeof(last))==sizeof(last))return;
+    if(NT_SUCCESS(RtlWriteRegistryValue(RTL_REGISTRY_SERVICES,L"qcom_gpu",L"ErhaiNv12PoolStatsV1",
+                                      REG_BINARY,&current,sizeof(current))))last=current;
+}
+
 NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation) {
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
     /* TDR 复位期间存在短暂停机空窗：释放 Bridge.Lock 等待复位完成（最多 3 秒），防止 DWM 重建主表面撞上 STATUS_DEVICE_NOT_READY */
@@ -162,7 +321,7 @@ NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation) {
            省去 3 线程 CPU 软件放大与 5.5 GB/s 共享显存带宽；若连续内存不足则无缝回退 MmCached 软缩放。 */
         BOOLEAN hwScale=nonNativeScanout && A830DpuCanScale(a) && A830DisplayWantHwScale(a);
         status=allocation->Resource.Format==A830_FORMAT_NV12?
-            GpuAllocateContiguous(&allocation->Buffer,size,MmWriteCombined,0xdfffffff,0):
+            Nv12AllocateLocked(&allocation->Buffer,size):
             (scanout || extScanout)?A830ScanoutAllocate(a,&allocation->Buffer,size):
             hwScale?GpuAllocateContiguous(&allocation->Buffer,size,MmWriteCombined,0xdfffffff,0):
             nonNativeScanout?GpuAllocateCached(&allocation->Buffer,size):STATUS_NOT_SUPPORTED;
@@ -177,9 +336,19 @@ NTSTATUS A830SharedCreate(A830_ALLOCATION *allocation) {
             if(address+size<=bo->Address)break;
             address=bo->Address+bo->Size;
         }
-        if(address+size>A830_SHARED_END){if(!A830ScanoutFree(Bridge.Adapter,&allocation->Buffer))GpuFree(&allocation->Buffer);status=STATUS_INSUFFICIENT_RESOURCES;goto done;}
+        if(address+size>A830_SHARED_END){SharedBufferFreeLocked(&allocation->Buffer);status=STATUS_INSUFFICIENT_RESOURCES;goto done;}
         status=GpuMap(Bridge.Hardware,0,&allocation->Buffer,address);
-        if(!NT_SUCCESS(status)){if(!A830ScanoutFree(Bridge.Adapter,&allocation->Buffer))GpuFree(&allocation->Buffer);goto done;}
+        if(!NT_SUCCESS(status)){
+            /* MapLocked publishes Address only after its flush succeeds. This
+               newly selected range is still private under Bridge.Lock. Remove
+               any partial mapping before reusing physical NV12 pages. */
+            if(allocation->Resource.Format==A830_FORMAT_NV12) {
+                allocation->Buffer.Address=address;
+                GpuUnmap(Bridge.Hardware,0,&allocation->Buffer);
+            }
+            SharedBufferFreeLocked(&allocation->Buffer);
+            goto done;
+        }
         InsertTailList(position,&allocation->Entry);
         PushEntryList(SharedBucket(address),&allocation->AddressEntry);
         allocation->References=1;
@@ -238,7 +407,7 @@ static VOID CollectSharedPending(VOID) {
         /* Recycle physical pages only after one TLB sync for the whole group. */
         if(Bridge.Hardware && Bridge.Hardware->Online)GpuUnmapBatch(Bridge.Hardware,0,buffers,count);
         for(ULONG i=0;i<count;i++) {
-            if(!A830ScanoutFree(Bridge.Adapter,buffers[i]))GpuFree(buffers[i]);
+            SharedBufferFreeLocked(buffers[i]);
             ExFreePoolWithTag(allocations[i],GPU_TAG);
         }
     }
@@ -364,6 +533,7 @@ static VOID LoadPowerPolicy(GPU *gpu) {
 }
 static VOID Governor(PVOID context) {
     A830_BRIDGE *g=context;
+    ULONGLONG nextPoolStats=0;
     for(;;) {
         BOOLEAN inactive=(g->Adapter && !g->Adapter->PanelOn && !g->Adapter->MonitorOn);
         LARGE_INTEGER interval;
@@ -377,6 +547,11 @@ static VOID Governor(PVOID context) {
             }
             if(g->Adapter)A830DpuFlushRuntimeStats(g->Adapter);
             ExReleaseRundownProtection(&g->ClockAccess);
+        }
+        ULONGLONG now=KeQueryInterruptTime();
+        if(now>=nextPoolStats) {
+            nextPoolStats=now+100000000ULL;
+            Nv12PublishStats();
         }
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
@@ -967,9 +1142,11 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device,PIRP request) {
 }
 VOID A830BridgeAttach(A830_ADAPTER *adapter) {
     if(!Bridge.Device)return;
+    ULONG nv12Slots=Nv12ReadBudget(Bridge.Device->DriverObject);
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
     Bridge.Adapter=adapter;Bridge.Hardware=&adapter->Hardware;
     if(adapter->Hardware.Online)LoadPowerPolicy(&adapter->Hardware);
+    if(adapter->Hardware.Online)Nv12StartLocked(nv12Slots);
     adapter->BridgeAttached=TRUE;
     if(Bridge.HardwareStopped){ExReInitializeRundownProtection(&Bridge.HardwareAccess);Bridge.HardwareStopped=FALSE;}
     ResumeClock(&Bridge);
@@ -980,6 +1157,7 @@ VOID A830BridgeDetach(A830_ADAPTER *adapter) {
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
     if(Bridge.Adapter==adapter) {
         adapter->BridgeAttached=FALSE;
+        Nv12StopLocked();
         PauseClock(&Bridge);
         if(!Bridge.HardwareStopped) {
             Bridge.HardwareStopped=TRUE;
@@ -989,6 +1167,7 @@ VOID A830BridgeDetach(A830_ADAPTER *adapter) {
         }
         for(PLIST_ENTRY entry=Bridge.Clients.Flink;entry!=&Bridge.Clients;entry=entry->Flink)
             CleanupClientResources(&Bridge,CONTAINING_RECORD(entry,A830_CLIENT,Entry));
+        CollectSharedPending();
         Bridge.Adapter=NULL;Bridge.Hardware=NULL;
     }
     KeReleaseMutex(&Bridge.Lock,FALSE);
@@ -1242,6 +1421,9 @@ VOID A830BridgeRemove(VOID) {
 }
 VOID A830BridgeDestroy(VOID) {
     A830BridgeRemove();Bridge.Device=NULL;
+    KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
+    Nv12StopLocked();
+    KeReleaseMutex(&Bridge.Lock,FALSE);
     ExDeleteNPagedLookasideList(&Bridge.PreparedPool);
     if(Bridge.AddressBits){ExFreePoolWithTag(Bridge.AddressBits,GPU_TAG);Bridge.AddressBits=NULL;}
 }

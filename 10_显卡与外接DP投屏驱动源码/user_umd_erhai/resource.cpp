@@ -38,10 +38,24 @@ static void evict_allocation(Device *d,Resource *r) {
    d->callbacks.pfnEvictCb(d->runtime,&ev);
  }
 }
+/* External NV12 has one shared pitch. Keep the native chroma offset, including any gap. */
+static bool shared_nv12_layout(const Resource *r,VkDeviceSize size,const VkSubresourceLayout &uv) {
+ if(!r->width || !r->height || ((r->width|r->height)&1) || r->pitch<r->width || uv.rowPitch!=r->pitch)return false;
+ const VkDeviceSize align=planar_linear_height_align(r,true),lines=(r->height+align-1)&~(align-1);
+ const VkDeviceSize visible=VkDeviceSize(r->height/2-1)*r->pitch+r->width;
+ return uv.offset>=lines*r->pitch && uv.size>=visible && uv.offset<=size && visible<=size-uv.offset;
+}
 static bool imported_image(Device *d,Resource *r) {
  A830_ALLOCATION_ADDRESS a={A830_ABI_VERSION,r->allocation,0,0,0,0,0};D3DDDICB_ESCAPE e{};e.hDevice=d->runtime;e.hContext=d->context;e.pPrivateDriverData=&a;e.PrivateDriverDataSize=sizeof(a);
  HRESULT hr=d->callbacks.pfnEscapeCb(d->adapter,&e);if(FAILED(hr)){error(d,hr);return false;}
- r->pitch=a.Pitch;return image_create(d,r,a.Address,a.Size);
+ r->pitch=a.Pitch;if(!image_create(d,r,a.Address,a.Size))return false;
+ if(r->format==DXGI_FORMAT_NV12 && r->storage.external) {
+   /* image_create already checked plane 0 on this image. */
+   VkImageSubresource sub{VK_IMAGE_ASPECT_PLANE_1_BIT,0,0};VkSubresourceLayout uv{};
+   d->vk.GetImageSubresourceLayout(d->device,r->storage.image,&sub,&uv);
+   if(!shared_nv12_layout(r,a.Size,uv)){error(d,E_INVALIDARG);return false;}
+ }
+ return true;
 }
 static UINT image_copies(Resource *r,UINT sub,UINT x,UINT y,UINT z,UINT width,UINT height,UINT depth,VkBufferImageCopy (&copies)[2]) {
  copies[0].imageSubresource={aspects(r->format),sub%r->levels,sub/r->levels,1};copies[0].imageOffset={(INT)x,(INT)y,(INT)z};copies[0].imageExtent={width,height,depth};

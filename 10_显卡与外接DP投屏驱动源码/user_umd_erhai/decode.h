@@ -374,7 +374,12 @@ struct Decoder {
    if(FAILED(hr))return hr;
    if(sequence<=30)umd_diag("AV1 hidden show_existing OK seq=%llu slot=%u outBytes=%u",(unsigned long long)sequence,av1HiddenSlot,frame.Bytes);
   }
-  if(frame.Bytes && (frame.Time!=sequence || frame.Bytes!=bytes || frame.Width!=width || frame.Height!=height || frame.BitDepth!=config.BitDepth)){umd_diag("DecodeComplete mismatch t=%llu/%llu b=%u/%u %ux%u/%ux%u bd=%u/%u",(unsigned long long)frame.Time,(unsigned long long)sequence,frame.Bytes,bytes,frame.Width,frame.Height,width,height,frame.BitDepth,config.BitDepth);return E_FAIL;}
+  /* A DPB-only refresh has no display surface to publish. */
+  if(!frame.Bytes) {
+   if(!updateDirty)return S_OK;
+   return HRESULT_FROM_WIN32(ERROR_NO_DATA);
+  }
+  if(frame.Time!=sequence || frame.Bytes!=bytes || frame.Width!=width || frame.Height!=height || frame.BitDepth!=config.BitDepth){umd_diag("DecodeComplete mismatch t=%llu/%llu b=%u/%u %ux%u/%ux%u bd=%u/%u",(unsigned long long)frame.Time,(unsigned long long)sequence,frame.Bytes,bytes,frame.Width,frame.Height,width,height,frame.BitDepth,config.BitDepth);return E_FAIL;}
   if(sequence<=35 || (sequence%30)==0){double inv=qpf.QuadPart?1000.0/qpf.QuadPart:0.0;umd_diag("Iris HW Frame #%llu codec=7 %ux%u sub=%u exact=%d OK total=%.2fms (surf=%.2f in=%.2f wait=%.2f)",(unsigned long long)sequence,width,height,subIdx,exactRefresh,(tDone.QuadPart-tStart.QuadPart)*inv,(tSurf.QuadPart-tStart.QuadPart)*inv,(tIn.QuadPart-tSurf.QuadPart)*inv,(tDone.QuadPart-tIn.QuadPart)*inv);}
   if(updateDirty) {
    MarkDecodedSurfaceDirty(d,r,subIdx);
@@ -589,7 +594,12 @@ struct Decoder {
     if(sequence<=30)umd_diag("Iris hidden/empty frame seq=%llu codec=%u show=%u",(unsigned long long)sequence,codec,codec==5?(unsigned)vp9.show_frame:codec==7?(unsigned)av1.format.show_frame:1u);
    }
   }
-  if(frame.Bytes && (frame.Time!=sequence || frame.Bytes!=bytes || frame.Width!=width || frame.Height!=height || frame.BitDepth!=config.BitDepth)){umd_diag("DecodeComplete mismatch t=%llu/%llu b=%u/%u %ux%u/%ux%u bd=%u/%u",(unsigned long long)frame.Time,(unsigned long long)sequence,frame.Bytes,bytes,frame.Width,frame.Height,width,height,frame.BitDepth,config.BitDepth);return E_FAIL;}
+  /* A hidden VP9 frame without a show-existing request may be reference-only. */
+  if(!frame.Bytes) {
+   if(codec==5 && !vp9.show_frame && !vp9Hidden)return S_OK;
+   return HRESULT_FROM_WIN32(ERROR_NO_DATA);
+  }
+  if(frame.Time!=sequence || frame.Bytes!=bytes || frame.Width!=width || frame.Height!=height || frame.BitDepth!=config.BitDepth){umd_diag("DecodeComplete mismatch t=%llu/%llu b=%u/%u %ux%u/%ux%u bd=%u/%u",(unsigned long long)frame.Time,(unsigned long long)sequence,frame.Bytes,bytes,frame.Width,frame.Height,width,height,frame.BitDepth,config.BitDepth);return E_FAIL;}
   if(sequence<=35 || (sequence%30)==0){double inv=qpf.QuadPart?1000.0/qpf.QuadPart:0.0;umd_diag("Iris HW Frame #%llu codec=%u %ux%u sub=%u OK total=%.2fms (surf=%.2f in=%.2f wait=%.2f)",(unsigned long long)sequence,codec,width,height,target->sub,(tDone.QuadPart-tStart.QuadPart)*inv,(tSurf.QuadPart-tStart.QuadPart)*inv,(tIn.QuadPart-tSurf.QuadPart)*inv,(tDone.QuadPart-tIn.QuadPart)*inv);}
   {
    ApiLock lk(d);
