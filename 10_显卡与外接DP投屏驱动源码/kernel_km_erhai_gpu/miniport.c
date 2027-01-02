@@ -391,6 +391,12 @@ static NTSTATUS APIENTRY Present(HANDLE context,DXGKARG_PRESENT *p) {
     if(!dst || (p->Flags.Blt && !src)) {
         p->pDmaBuffer=NULL;return STATUS_SUCCESS;
     }
+    /* Preserve the caller's clipped update list, including disjoint regions.
+       VidSch repeats the same list with our MultipassOffset on the next DMA.
+       Validate before writing anything, and never advance on a short buffer. */
+    const ULONG first=p->MultipassOffset;
+    if(p->SubRectCnt ? (!p->pDstSubRects || first>=p->SubRectCnt) : first!=0)
+        return STATUS_INVALID_PARAMETER;
     if(!p->pDmaBuffer || p->DmaSize<sizeof(ULONG) ||
        !p->pDmaBufferPrivateData || p->DmaBufferPrivateDataSize<sizeof(A830_DMA))
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
@@ -402,20 +408,11 @@ static NTSTATUS APIENTRY Present(HANDLE context,DXGKARG_PRESENT *p) {
     dma->SrcSegment=srcSeg;dma->DstSegment=dstSeg;
     dma->SrcPhysical=srcPhys;dma->DstPhysical=dstPhys;
     dma->SrcRect=p->SrcRect;dma->DstRect=p->DstRect;
-    if(p->SubRectCnt && p->pDstSubRects) {
-        if(p->SubRectCnt<=A830_MAX_PRESENT_SUBRECTS) {
-            dma->SubRectCount=p->SubRectCnt;
-            RtlCopyMemory(dma->SubRects,p->pDstSubRects,p->SubRectCnt*sizeof(RECT));
-        } else {
-            RECT u=p->pDstSubRects[0];
-            for(ULONG i=1;i<p->SubRectCnt;i++) {
-                if(p->pDstSubRects[i].left<u.left)u.left=p->pDstSubRects[i].left;
-                if(p->pDstSubRects[i].top<u.top)u.top=p->pDstSubRects[i].top;
-                if(p->pDstSubRects[i].right>u.right)u.right=p->pDstSubRects[i].right;
-                if(p->pDstSubRects[i].bottom>u.bottom)u.bottom=p->pDstSubRects[i].bottom;
-            }
-            dma->SubRectCount=1;dma->SubRects[0]=u;
-        }
+    const ULONG remaining=p->SubRectCnt-first;
+    const ULONG count=remaining>A830_MAX_PRESENT_SUBRECTS?A830_MAX_PRESENT_SUBRECTS:remaining;
+    if(count) {
+        dma->SubRectCount=count;
+        RtlCopyMemory(dma->SubRects,p->pDstSubRects+first,count*sizeof(RECT));
     }
     *(PULONG)p->pDmaBuffer=0x50524553u;
     if(!noPatch && p->pPatchLocationListOut && p->PatchLocationListOutSize>=1) {
@@ -427,7 +424,8 @@ static NTSTATUS APIENTRY Present(HANDLE context,DXGKARG_PRESENT *p) {
     }
     p->pDmaBuffer=(PUCHAR)p->pDmaBuffer+sizeof(ULONG);
     p->pDmaBufferPrivateData=(PUCHAR)p->pDmaBufferPrivateData+sizeof(A830_DMA);
-    return STATUS_SUCCESS;
+    p->MultipassOffset=first+count;
+    return count<remaining?STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER:STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY ControlInterrupt(HANDLE adapter,DXGK_INTERRUPT_TYPE type,BOOLEAN enabled) {
     A830_ADAPTER *a=adapter;
