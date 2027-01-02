@@ -19,7 +19,16 @@ typedef struct { ULONG Size,Type,Flags,Payload,Port,Id,Reserved[2]; } IRIS_PACKE
 typedef struct {
     ULONG Type,Index;ULONGLONG Address;ULONG Offset,Size,DataOffset,DataSize;ULONGLONG Time;ULONG Flags,Reserved[5];
 } IRIS_BUFFER;
-typedef struct { GPU_BO Buffer;ULONG Offset,Size,Picture;ULONGLONG Time,Order,Source;BOOLEAN Ready,Queued; } IRIS_OUTPUT;
+typedef struct {
+    GPU_BO Buffer;
+    ULONG Offset,Size,Picture;
+    ULONGLONG Time,Order,Source;
+    BOOLEAN Ready,Queued;
+    /* Metadata only. The bridge retains the source until CloseDecoder.
+       Do not free the source MDL or confuse it with Buffer.Mdl (our view). */
+    PMDL SourceMdl;
+    ULONG LumaOffset,ChromaOffset,LumaBytes;
+} IRIS_OUTPUT;
 struct IRIS {
     IRIS *Core,*Next;
     GPU *Gpu;
@@ -36,7 +45,7 @@ struct IRIS {
     NTSTATUS Error;
     BOOLEAN InputDone;
     ULONG OutputCount,DpbCount,Codec,BitDepth,Stride,Scanline;
-    BOOLEAN SettingsChanged,DecodeDrained;
+    BOOLEAN SettingsChanged,DecodeDrained,Closing;
     ULONG Settings[12][2],SettingsMask;
     ULONGLONG OutputSequence;
     BOOLEAN Surfaces,QueuedSurfaces;
@@ -254,9 +263,21 @@ static NTSTATUS Response(IRIS *v,ULONG id) {
                         if(b->Index>=session->OutputCount)return STATUS_DEVICE_DATA_ERROR;
                         IRIS_OUTPUT *o=session->Output+b->Index;
                         if(b->Address!=(session->Codec?o->Buffer.Address:o->Buffer.Physical) || b->Offset || b->DataOffset>o->Buffer.Size ||
-                           b->DataSize>o->Buffer.Size-b->DataOffset || o->Ready)return STATUS_DEVICE_DATA_ERROR;
-                        o->Offset=b->DataOffset;o->Size=b->DataSize;o->Time=b->Time;o->Order=++session->OutputSequence;o->Ready=TRUE;o->Queued=FALSE;outputs|=1u<<b->Index;
-                        if(session->Codec && (b->Flags&0x10000000))session->DecodeDrained=TRUE;
+                           b->DataSize>o->Buffer.Size-b->DataOffset)return STATUS_DEVICE_DATA_ERROR;
+                        /* Only a redundant empty return to a retired decode surface
+                           during close may be ignored. Keep parsing this header for
+                           its command completion instead of forcing CoreShutdown.
+                           Direct and queued clients both stop through IrisDelete. */
+                        if(o->Ready || (session->Codec && !o->Queued)) {
+                            if(!session->Closing || !session->Codec || !session->Surfaces ||
+                               b->DataSize || b->DataOffset || !o->Buffer.Mdl ||
+                               !b->Address || !o->Order || o->Queued)
+                                return STATUS_DEVICE_DATA_ERROR;
+                        } else {
+                            o->Offset=b->DataOffset;o->Size=b->DataSize;o->Time=b->Time;o->Order=++session->OutputSequence;
+                            o->Ready=TRUE;o->Queued=FALSE;outputs|=1u<<b->Index;
+                            if(session->Codec && (b->Flags&0x10000000))session->DecodeDrained=TRUE;
+                        }
                     }
                 }
                 offset+=p->Size;
@@ -265,11 +286,14 @@ static NTSTATUS Response(IRIS *v,ULONG id) {
             if(session)for(ULONG i=0;i<session->OutputCount;i++)if(outputs&(1u<<i)) {
                 IRIS_OUTPUT *o=session->Output+i;o->Picture=session->Picture;
                 if(session->QueuedSurfaces && session->Codec!=7 && !o->Size && !session->DecodeDrained) {
-                    o->Ready=FALSE;NTSTATUS status=Buffer(session,2,i,&o->Buffer,2,0,0);
+                    o->Ready=FALSE;
+                    /* The return belongs to the header session, not necessarily the waiter. */
+                    if(session->Closing)continue;
+                    NTSTATUS status=Buffer(session,2,i,&o->Buffer,2,0,0);
                     if(!NT_SUCCESS(status))session->Error=status;
                 }
             }
-            if(session && session->SettingsChanged && NT_SUCCESS(session->Error)) {
+            if(session && !session->Closing && session->SettingsChanged && NT_SUCCESS(session->Error)) {
                 session->SettingsChanged=FALSE;
                 NTSTATUS status=(session->Started&2)?STATUS_NOT_SUPPORTED:DecodeOutputStart(session);
                 ULONG reason=0x0100000c;
@@ -638,8 +662,10 @@ NTSTATUS IrisDecodeInput(IRIS *v,const UCHAR *data,ULONG bytes,ULONGLONG time) {
             status=Send(v,0x01000008,3,1,v->Session,port,&reason,4,&id);
             if(NT_SUCCESS(status))status=Response(v,id);
         }
-        for(ULONG i=0;NT_SUCCESS(status) && i<v->OutputCount;i++)if(!v->Output[i].Queued)
-            status=Buffer(v,2,i,&v->Output[i].Buffer,2,0,0);
+        /* A cached surface mapping is not a fresh loan. Only the owner may resubmit it. */
+        if(!v->Surfaces)for(ULONG i=0;NT_SUCCESS(status) && i<v->OutputCount;i++)
+            if(!v->Output[i].Queued && !v->Output[i].Ready)
+                status=Buffer(v,2,i,&v->Output[i].Buffer,2,0,0);
         if(!NT_SUCCESS(status)){v->Error=status;return status;}
         v->DecodeDrained=FALSE;
     }
@@ -684,29 +710,47 @@ NTSTATUS IrisDecodeDrain(IRIS *v) {
     return Command(v,0x01000007,1);
 }
 NTSTATUS IrisDecodeSurface(IRIS *v,GPU_BO *source,const GPU_DECODE_SURFACE *surface) {
-    if(!v || !v->Surfaces || !NT_SUCCESS(v->Error) || !source || !surface)return STATUS_INVALID_DEVICE_STATE;
+    if(!v || !v->Surfaces || v->Closing || !NT_SUCCESS(v->Error) || !source || !source->Mdl || !surface)return STATUS_INVALID_DEVICE_STATE;
     if(!v->QueuedSurfaces)for(ULONG i=0;i<v->OutputCount;i++)if(v->Output[i].Ready || v->Output[i].Queued)return STATUS_DEVICE_BUSY;
     ULONG pixel=v->BitDepth==10?2:1,pitch=surface->Pitch,lines=surface->Scanlines;
     if(surface->Reserved || surface->Offset>MAXULONG || surface->ChromaOffset>MAXULONG || surface->Address!=source->Address ||
        pitch<v->Width*pixel || (pitch%(pixel==2?256:128)) || pitch/pixel>65535 ||
        lines<v->Height || (lines&31) || lines>65535 ||
        (ULONGLONG)pitch*(lines+lines/2)!=surface->Size || ((surface->Size|surface->Offset|surface->ChromaOffset)&4095))return STATUS_INVALID_PARAMETER;
+    /* The decoder maps the Y and UV page runs independently. Screen out an
+       overlap or a truncated run before touching the cache, including hits.
+       Alignment gaps and arrays with all Y layers before all UV layers are legal. */
+    ULONG luma=pitch*lines;
+    ULONGLONG yEnd=surface->Offset+luma,uvEnd=surface->ChromaOffset+(surface->Size-luma);
+    if(yEnd>source->Size || uvEnd>source->Size ||
+       (surface->Offset<uvEnd && surface->ChromaOffset<yEnd))return STATUS_INVALID_PARAMETER;
     if((v->Started&2) && (pitch!=v->Stride || lines!=v->Scanline))return STATUS_NOT_SUPPORTED;
     v->Stride=pitch;v->Scanline=lines;
     ULONG slots=min(v->OutputCount,32u);
     ULONGLONG address=source->Address+surface->Offset;ULONG selected=slots;
-    for(ULONG i=0;i<slots;i++)if(v->Output[i].Source==address && v->Output[i].Buffer.Size==surface->Size){selected=i;break;}
-    if(selected<slots && (v->Output[selected].Ready || v->Output[selected].Queued))return STATUS_DEVICE_BUSY;
-    if(selected==slots) {
-        ULONGLONG oldest=MAXULONGLONG;
-        for(ULONG i=0;i<slots;i++)if(!v->Output[i].Ready && !v->Output[i].Queued) {
-            if(!v->Output[i].Buffer.Mdl){selected=i;break;}
-            if(v->Output[i].Order<oldest){oldest=v->Output[i].Order;selected=i;}
+    BOOLEAN remap=TRUE;
+    for(ULONG i=0;i<slots;i++) {
+        IRIS_OUTPUT *o=&v->Output[i];
+        if(!o->Buffer.Mdl || o->Source!=address)continue;
+        if(o->Ready || o->Queued)return STATUS_DEVICE_BUSY;
+        selected=i;
+        remap=o->SourceMdl!=source->Mdl || o->LumaOffset!=surface->Offset ||
+              o->ChromaOffset!=surface->ChromaOffset || o->LumaBytes!=luma ||
+              o->Buffer.Size!=surface->Size || o->Buffer.Cached!=source->Cached;
+        break;
+    }
+    if(remap) {
+        if(selected==slots) {
+            ULONGLONG oldest=MAXULONGLONG;
+            for(ULONG i=0;i<slots;i++)if(!v->Output[i].Ready && !v->Output[i].Queued) {
+                if(!v->Output[i].Buffer.Mdl){selected=i;break;}
+                if(v->Output[i].Order<oldest){oldest=v->Output[i].Order;selected=i;}
+            }
+            if(selected==slots)return STATUS_DEVICE_BUSY;
         }
-        if(selected==slots)return STATUS_DEVICE_BUSY;
         BOOLEAN needSync=FALSE;
         IrisMemoryReturnNoSync(&v->Core->Memory[1],&v->Output[selected].Buffer,&needSync);
-        v->Output[selected].Source=0;
+        RtlZeroMemory(&v->Output[selected],sizeof(v->Output[selected]));
         ULONG pages=surface->Size>>12;
         while(!IrisMemoryHasSpace(&v->Core->Memory[1],pages)) {
             /* 8K P010 等大表面下按 LRU 批量回收最老空闲借用槽，合并为单次 SMMU TLB Sync */
@@ -716,7 +760,7 @@ NTSTATUS IrisDecodeSurface(IRIS *v,GPU_BO *source,const GPU_DECODE_SURFACE *surf
             }
             if(evict==slots)break;
             IrisMemoryReturnNoSync(&v->Core->Memory[1],&v->Output[evict].Buffer,&needSync);
-            v->Output[evict].Source=0;
+            RtlZeroMemory(&v->Output[evict],sizeof(v->Output[evict]));
         }
         NTSTATUS status=IrisMemoryBorrow(&v->Core->Memory[1],&v->Output[selected].Buffer,source,(ULONG)surface->Offset,(ULONG)surface->ChromaOffset,pitch*lines,surface->Size);
         if(!NT_SUCCESS(status)) {
@@ -724,6 +768,10 @@ NTSTATUS IrisDecodeSurface(IRIS *v,GPU_BO *source,const GPU_DECODE_SURFACE *surf
             v->Error=status;return status;
         }
         v->Output[selected].Source=address;
+        v->Output[selected].SourceMdl=source->Mdl;
+        v->Output[selected].LumaOffset=(ULONG)surface->Offset;
+        v->Output[selected].ChromaOffset=(ULONG)surface->ChromaOffset;
+        v->Output[selected].LumaBytes=luma;
     }
     v->Selected=selected;
     if(v->Started&2)return Buffer(v,2,selected,&v->Output[selected].Buffer,2,0,0);
@@ -931,6 +979,8 @@ NTSTATUS IrisDelete(IRIS *v) {
     IRIS *core=v->Core;
     if(core->ScmPending)return STATUS_DEVICE_BUSY;
     if(v->Session && core->FirmwareReady) {
+        /* A late settings change must not start a new output port during teardown. */
+        v->Closing=TRUE;
         NTSTATUS previous=v->Error,status=core->Error;v->Error=STATUS_SUCCESS;
         for(ULONG port=2;NT_SUCCESS(status) && NT_SUCCESS(previous) && port;port--)if(v->Started&port) {
             status=Command(v,0x01000006,port);if(NT_SUCCESS(status))v->Started&=~port;

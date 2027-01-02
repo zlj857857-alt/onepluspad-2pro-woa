@@ -157,6 +157,9 @@ ErrorControl=0
 LoadOrderGroup=Video
 ServiceBinary=%13%\qcom_gpu.sys
 Dependencies=qcom_smmu
+AddReg=Erhai.VideoPool
+[Erhai.VideoPool]
+HKR,Parameters,ErhaiNv12Slots,0x00010003,16
 [Strings]
 Provider="AnyLaySys"
 Manufacturer="Qualcomm"
