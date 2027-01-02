@@ -112,7 +112,13 @@ typedef struct {
     volatile LONG Resetting;
     volatile LONG PowerCalls,LastPowerUid,LastPowerState,LastPowerAction;
     volatile LONG64 StatIrqCount,StatIrqPollRescue,StatTdrCount,StatAllocFail;
+    /* Private scalar state for reset routing, fault reporting and drain
+       observation. New storage is zeroed by ExAllocatePool2. */
+    volatile LONG FaultReportState,ResetStage,BridgeBusy,ContextDrainCount;
+    volatile LONG ResetEngineCalls,ResetEngineDeclined,ResetAdapterCalls,RestartCalls;
 } A830_ADAPTER;
+/* Bridge is a singleton. Keep the client drain count independent of adapter lifetime. */
+extern volatile LONG A830ClientDrainCount;
 static __forceinline LONG A830SetFailure(A830_ADAPTER *a,LONG status) {
     LONG previous=InterlockedExchange(&a->Failed,status);
     if(a->Hardware.StatusBuffer.Cpu)InterlockedExchange((volatile LONG *)&((GPU_STATUS *)a->Hardware.StatusBuffer.Cpu)->Failure,status);
@@ -149,7 +155,8 @@ VOID A830RecycleJob(A830_ADAPTER *adapter,A830_JOB *job);
 NTSTATUS A830Prepare(PEPROCESS process,ULONGLONG lease,const GPU_SUBMIT *commands,ULONG count,A830_PREPARED **prepared);
 NTSTATUS A830Issue(A830_PREPARED *prepared,PULONGLONG fence);
 VOID A830ReleasePrepared(A830_PREPARED *prepared);
-VOID A830Retire(A830_ADAPTER *adapter);
+BOOLEAN A830NeedsAdapterRecovery(A830_ADAPTER *adapter);
+VOID A830RetireStopped(A830_ADAPTER *adapter);
 BOOLEAN A830InterruptComplete(PVOID context);
 VOID A830DrainCompletionNotifications(A830_ADAPTER *adapter,BOOLEAN stopped);
 NTSTATUS A830ContextStart(A830_CONTEXT *context,A830_CONTEXT_DATA *data);
@@ -197,7 +204,7 @@ VOID A830BridgeDestroy(VOID);
 VOID A830BridgeRemove(VOID);
 VOID A830BridgeAttach(A830_ADAPTER *adapter);
 VOID A830BridgeDetach(A830_ADAPTER *adapter);
-VOID A830BridgeCollectShared(VOID);
+BOOLEAN A830BridgeCollectShared(VOID);
 BOOLEAN A830PathSupport(D3DKMDT_VIDPN_PRESENT_PATH *path,const DXGKARG_ENUMVIDPNCOFUNCMODALITY *args);
 NTSTATUS A830Map(A830_ADAPTER *adapter,GPU_BO *buffer,ULONGLONG address);
 NTSTATUS A830BridgeExecute(const GPU_COMMAND *commands,ULONG count);

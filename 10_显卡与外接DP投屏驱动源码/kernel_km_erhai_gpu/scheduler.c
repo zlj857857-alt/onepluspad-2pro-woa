@@ -90,7 +90,9 @@ VOID A830ContextStop(A830_CONTEXT *c) {
     }
     /* Only jobs already transferred to Submit remain; their refs are released
        by actual fence retirement or quiesced reset, never by a counter reset. */
+    InterlockedIncrement(&c->Adapter->ContextDrainCount);
     ExWaitForRundownProtectionRelease(&c->Jobs);
+    InterlockedDecrement(&c->Adapter->ContextDrainCount);
     if(c->CompletionBuffer.Mdl)ExDeleteNPagedLookasideList(&c->RenderPool);
     if(c->CompletionMap) {
         KAPC_STATE state;BOOLEAN attach=PsGetCurrentProcess()!=c->Process;
@@ -453,11 +455,18 @@ static BOOLEAN TakePreemption(A830_ADAPTER *a,PULONG node,PULONG fence) {
     }
     KeReleaseSpinLock(&a->QueueLock,old);return ready;
 }
-VOID A830Retire(A830_ADAPTER *a) {
-    if(a->Failed && !a->Stopping)return;
-    ULONGLONG completed=a->Hardware.Memory.Cpu?*(volatile ULONGLONG *)a->Hardware.Memory.Cpu:0;
+/* Stopping is only a REQUEST. Until StopWorker has joined this thread and
+   returned from GpuStop, the GPU may still read every pinned object. */
+static BOOLEAN MayRetire(A830_ADAPTER *a,A830_JOB *job,ULONGLONG completed,BOOLEAN stopped) {
+    if(stopped)return TRUE;
+    if(ReadAcquire(&a->Stopping) || ReadAcquire(&a->Failed))return FALSE;
+    return job->HardwareFence<=completed && !A830FenceAfter(job->Fence,a->Completed[job->Node]);
+}
+static VOID RetireJobs(A830_ADAPTER *a,BOOLEAN stopped) {
+    if(!stopped && (ReadAcquire(&a->Stopping) || ReadAcquire(&a->Failed)))return;
+    ULONGLONG completed=!stopped && a->Hardware.Memory.Cpu?*(volatile ULONGLONG *)a->Hardware.Memory.Cpu:0;
     KeMemoryBarrier();
-    if(!a->Stopping) {
+    if(!stopped) {
         ULONG read=a->IrqRead,write=a->IrqWrite;
         if(read!=write) {
             KeMemoryBarrier();
@@ -478,7 +487,7 @@ VOID A830Retire(A830_ADAPTER *a) {
     KIRQL old;KeAcquireSpinLock(&a->QueueLock,&old);
     while(!IsListEmpty(&a->Inflight)) {
         A830_JOB *job=CONTAINING_RECORD(a->Inflight.Flink,A830_JOB,Entry);
-        if(!a->Stopping && !a->Failed && (job->HardwareFence>completed || A830FenceAfter(job->Fence,a->Completed[job->Node])))break;
+        if(!MayRetire(a,job,completed,stopped))break;
         InsertTailList(&retired,RemoveHeadList(&a->Inflight));
     }
     KeReleaseSpinLock(&a->QueueLock,old);
@@ -494,6 +503,10 @@ VOID A830Retire(A830_ADAPTER *a) {
         KeReleaseSpinLock(&a->QueueLock,old);
     }
     QcomGpuScanoutNotifyFence(a);
+}
+VOID A830RetireStopped(A830_ADAPTER *a) {
+    NT_ASSERT(a->Stopping && !a->Thread && !a->Hardware.Online);
+    RetireJobs(a,TRUE);
 }
 BOOLEAN A830NotifyVsync(PVOID context) {
     A830_ADAPTER *a=context;DXGKARGCB_NOTIFY_INTERRUPT_DATA notification;
@@ -961,12 +974,56 @@ static ULONGLONG VsyncPeriod(A830_ADAPTER *a) {
     ULONG rate=A830RefreshRate(a);if(!rate)rate=119;
     return (10000000ULL+rate/2)/rate;
 }
+/* Serialize with FreezeAtInterrupt. A DPC can already be pending, which
+   does not invalidate the interrupt notification. */
+static BOOLEAN NotifySharedFault(PVOID context) {
+    A830_ADAPTER *a=context;
+    if(ReadAcquire(&a->Stopping) || ReadAcquire(&a->Resetting))return FALSE;
+    (VOID)Notify(a);
+    return TRUE;
+}
+/* This is the same predicate for which ResetEngine must refuse a local
+   reset. An IRQ queue head is not a reliable identifier of the offending
+   packet on a shared VM. Request the appropriate recovery directly, once,
+   even if the queue was empty or the packed node/fence happens to be zero. */
+static BOOLEAN ReportSharedFault(A830_ADAPTER *a) {
+    if(!ReadAcquire(&a->Failed))return FALSE;
+    if(ReadAcquire(&a->Stopping) || ReadAcquire(&a->Resetting))return TRUE;
+    LONG prior=ReadAcquire(&a->FaultReportState);
+    if(prior)return prior>0;
+    if(!A830NeedsAdapterRecovery(a))return FALSE;
+    if(InterlockedCompareExchange(&a->FaultReportState,1,0))return TRUE;
+    RtlZeroMemory(&a->Notify,sizeof(a->Notify));
+    a->Notify.InterruptType=DXGK_INTERRUPT_DMA_PAGE_FAULTED;
+    a->Notify.DmaPageFaulted.NodeOrdinal=0;
+    a->Notify.DmaPageFaulted.FaultedPrimitiveAPISequenceNumber=MAXULONGLONG;
+    a->Notify.DmaPageFaulted.FaultedPipelineStage=DXGK_RENDER_PIPELINE_STAGE_UNKNOWN;
+    a->Notify.DmaPageFaulted.FaultedBindTableEntry=MAXULONG;
+    a->Notify.DmaPageFaulted.PageFaultFlags=(DXGK_PAGE_FAULT_FLAGS)(
+        DXGK_PAGE_FAULT_ADAPTER_RESET_REQUIRED|DXGK_PAGE_FAULT_FENCE_INVALID|
+        ((a->Hardware.VmFaultSyn&(1u<<4))?DXGK_PAGE_FAULT_WRITE:0));
+    a->Notify.DmaPageFaulted.FaultedVirtualAddress=a->Hardware.VmFaultFar;
+    a->Notify.DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCode=1;
+    a->Notify.DmaPageFaulted.FaultErrorCode.DeviceSpecificCode=a->Hardware.VmFaultFsr&0x7fffffffu;
+    BOOLEAN sent=FALSE;
+    NTSTATUS status=a->Dxgk.DxgkCbSynchronizeExecution(a->Dxgk.DeviceHandle,NotifySharedFault,a,0,&sent);
+    if(!NT_SUCCESS(status) || !sent){
+        /* Do not lose a pending, independently latched fence on failure. */
+        InterlockedExchange(&a->FaultReportState,-1);
+        return ReadAcquire(&a->Stopping) || ReadAcquire(&a->Resetting);
+    }
+    InterlockedExchange(&a->FaultReportState,2);
+    InterlockedExchange64(&a->FaultFence,0);
+    InterlockedExchange((volatile LONG *)&a->Hardware.HangCause,0);
+    return TRUE;
+}
 VOID A830Worker(PVOID context) {
     A830_ADAPTER *a=context;
     PEX_TIMER inflightTimer=ExAllocateTimer(NULL,NULL,EX_TIMER_HIGH_RESOLUTION);
     ULONGLONG nextVsync=KeQueryInterruptTime();
     if(!A830DpuEnabled(a))nextVsync+=VsyncPeriod(a);
     for(;;) {
+        if(ReadAcquire(&a->Stopping))break;
         LARGE_INTEGER timeout={0},*wait=NULL;
         BOOLEAN dpu=A830DpuEnabled(a);
         if(!dpu && a->VsyncEnabled) {
@@ -1013,6 +1070,12 @@ VOID A830Worker(PVOID context) {
                 timeout.QuadPart=hiDue;wait=&timeout;
             }
         }
+        /* A contended optional cleanup retries even on a static desktop.
+           Never replace the earlier display/IRQ deadline. */
+        if(ReadAcquire(&a->BridgeBusy) && !a->Failed && !useHiRes &&
+           (!wait || timeout.QuadPart < -160000LL)){
+            timeout.QuadPart=-160000LL;wait=&timeout;
+        }
         NTSTATUS waitStatus;
         if(useHiRes) {
             PVOID objs[2]={&a->Wake,inflightTimer};
@@ -1022,13 +1085,13 @@ VOID A830Worker(PVOID context) {
         } else {
             waitStatus=KeWaitForSingleObject(&a->Wake,Executive,KernelMode,FALSE,wait);
         }
+        if(ReadAcquire(&a->Stopping))break;
         if(a->VsyncEnabled)InterlockedIncrement64(&a->StatWakeCount);
+        if(ReportSharedFault(a))goto display;
         ULONG prevIrqRead=a->IrqRead;
-        A830Retire(a);
+        RetireJobs(a,FALSE);
         if(waitStatus==STATUS_TIMEOUT && hasInflight && dpu && a->IrqRead!=prevIrqRead)
             InterlockedIncrement64(&a->StatIrqPollRescue);
-        A830DpuWork(a);
-        A830BridgeCollectShared();
         if(a->Stopping)break;
         /* #196 GPU 挂死快路径：RBBM 报 HANG_DETECT/CP_HW_ERROR 时精准定位队头罪魁任务并触发单引擎 TDR，避免干等 2 秒拖垮 DWM */
         ULONG hangCause=(ULONG)InterlockedExchange((volatile LONG *)&a->Hardware.HangCause,0);
@@ -1056,6 +1119,7 @@ VOID A830Worker(PVOID context) {
         }
         LONG64 fault=InterlockedExchange64(&a->FaultFence,0);
         if(fault) {
+            if(ReportSharedFault(a))goto display;
             RtlZeroMemory(&a->Notify,sizeof(a->Notify));a->Notify.InterruptType=DXGK_INTERRUPT_DMA_PAGE_FAULTED;
             a->Notify.DmaPageFaulted.FaultedFenceId=(ULONG)fault;
             a->Notify.DmaPageFaulted.NodeOrdinal=(ULONG)((ULONGLONG)fault>>32);
@@ -1063,6 +1127,15 @@ VOID A830Worker(PVOID context) {
             a->Notify.DmaPageFaulted.FaultErrorCode.IsDeviceSpecificCode=1;
             a->Notify.DmaPageFaulted.FaultErrorCode.DeviceSpecificCode=(ULONG)a->Failed&0x7fffffffu;Signal(a);
         }
+display:
+        if(a->Stopping)break;
+        A830DpuWork(a);
+        if(a->Stopping)break;
+        if(!a->Failed) {
+            BOOLEAN busy=!A830BridgeCollectShared();
+            if(busy!=(BOOLEAN)ReadAcquire(&a->BridgeBusy))InterlockedExchange(&a->BridgeBusy,busy);
+        }
+        if(a->Stopping)break;
         ULONGLONG now=KeQueryInterruptTime();BOOLEAN tick=!dpu && a->VsyncEnabled && now>=nextVsync;
         if(tick){
             ULONGLONG period=VsyncPeriod(a);

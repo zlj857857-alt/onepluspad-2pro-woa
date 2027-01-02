@@ -72,6 +72,11 @@ typedef struct {
     /* 最近一次提交的 IB 元数据，仅在发生 TDR 时落盘 ErhaiGpuHangDiag */
     ULONGLONG LastIbAddr;
     ULONG LastIbWords,LastIbCount;
+    /* First VM0 address fault of this hardware start. Published once by
+       the interrupt path: 0=empty, 1=writing, 2=readable. Private to KMD. */
+    volatile LONG VmFaultState;
+    ULONG VmFaultFsr,VmFaultSyn;
+    ULONGLONG VmFaultFar,VmFaultTime;
 } GPU;
 static __forceinline VOID GpuSetFault(GPU *g,ULONG fault) {
     g->Fault=fault;

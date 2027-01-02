@@ -71,7 +71,9 @@ static VOID StopWorker(A830_ADAPTER *a) {
         KeSetEvent(c->Completion,IO_NO_INCREMENT,FALSE);
     }
     KeReleaseSpinLock(&a->ContextLock,old);KeSetEvent(&a->Wake,IO_NO_INCREMENT,FALSE);
+    InterlockedExchange(&a->ResetStage,3);
     if(a->Thread){ZwWaitForSingleObject(a->Thread,FALSE,NULL);ZwClose(a->Thread);a->Thread=NULL;}
+    InterlockedExchange(&a->ResetStage,4);
     /* Hardware may still read pinned command BOs. Quiesce before dropping references. */
     {
        if(a->BridgeAttached)A830BridgeStopHardware(a);
@@ -80,7 +82,8 @@ static VOID StopWorker(A830_ADAPTER *a) {
     KeAcquireSpinLock(&a->QueueLock,&old);
     A830DrainCompletionNotifications(a,TRUE);
     KeReleaseSpinLock(&a->QueueLock,old);
-    A830Retire(a);
+    InterlockedExchange(&a->ResetStage,5);
+    A830RetireStopped(a);
     PLIST_ENTRY entry;
     while((entry=ExInterlockedRemoveHeadList(&a->Pending,&a->QueueLock))) {
         A830FinishJob(CONTAINING_RECORD(entry,A830_JOB,Entry),TRUE);
@@ -88,7 +91,10 @@ static VOID StopWorker(A830_ADAPTER *a) {
     }
 }
 static NTSTATUS StartWorker(A830_ADAPTER *a) {
+    if(a->Thread)return STATUS_SUCCESS;
     OBJECT_ATTRIBUTES attributes;InitializeObjectAttributes(&attributes,NULL,OBJ_KERNEL_HANDLE,NULL,NULL);
+    InterlockedExchange(&a->FaultReportState,0);
+    InterlockedExchange(&a->BridgeBusy,0);
     InterlockedExchange(&a->Stopping,0);
     return PsCreateSystemThread(&a->Thread,SYNCHRONIZE,&attributes,NULL,NULL,A830Worker,a);
 }
@@ -340,7 +346,38 @@ static NTSTATUS Power(PVOID context,ULONG uid,DEVICE_POWER_STATE state,POWER_ACT
 }
 static VOID Unload(VOID){A830BridgeDestroy();}
 static NTSTATUS APIENTRY Collect(HANDLE adapter,const DXGKARG_COLLECTDBGINFO *p) {
-    UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_NOT_SUPPORTED;
+    /* Snapshot only scalar KMD state, before an attempted reset can block.
+       Never acquire a lock, touch MMIO, chase a job pointer or write a file
+       from this callback. No CPU addresses or page-frame numbers. */
+    A830_ADAPTER *a=adapter;
+    if(!a || !p || !p->pBuffer || p->BufferSize<8)return STATUS_NOT_SUPPORTED;
+    ULONGLONG rec[22]={0};
+    rec[0]=0x4741494430333841ULL; /* A830DIAG, little endian */
+    rec[1]=p->Reason;rec[2]=KeQueryInterruptTime();
+    rec[3]=(ULONG)ReadAcquire(&a->Generation);
+    rec[4]=(ULONG)ReadAcquire(&a->Failed);
+    rec[5]=(ULONG)ReadAcquire((volatile LONG *)&a->Hardware.Fault);
+    rec[6]=(ULONG)ReadAcquire(&a->Hardware.VmFaultState);
+    if(rec[6]==2){
+        rec[7]=a->Hardware.VmFaultTime;rec[8]=a->Hardware.VmFaultFsr;
+        rec[9]=a->Hardware.VmFaultSyn;rec[10]=a->Hardware.VmFaultFar;
+        KeMemoryBarrier();
+        if(ReadAcquire(&a->Hardware.VmFaultState)!=2 || rec[3]!=(ULONG)ReadAcquire(&a->Generation)
+            || rec[7]!=a->Hardware.VmFaultTime){
+            rec[6]=3;rec[7]=0;rec[8]=0;rec[9]=0;rec[10]=0;
+        }
+    }
+    rec[11]=(ULONG)ReadAcquire(&a->ResetStage);
+    rec[12]=(ULONG)ReadAcquire(&a->FaultReportState);
+    rec[13]=(ULONG)ReadAcquire(&a->BridgeBusy);
+    rec[14]=(ULONG)ReadAcquire(&A830ClientDrainCount);
+    rec[15]=(ULONG)ReadAcquire(&a->ContextDrainCount);
+    rec[16]=(ULONG)ReadAcquire(&a->ResetEngineCalls);rec[17]=(ULONG)ReadAcquire(&a->ResetEngineDeclined);
+    rec[18]=(ULONG)ReadAcquire(&a->ResetAdapterCalls);rec[19]=(ULONG)ReadAcquire(&a->RestartCalls);
+    rec[20]=(ULONG)ReadAcquire(&a->Stopping);rec[21]=(ULONG)ReadAcquire(&a->Resetting);
+    SIZE_T len=p->BufferSize<sizeof(rec)?p->BufferSize:sizeof(rec);
+    RtlCopyMemory(p->pBuffer,rec,len);
+    return STATUS_SUCCESS;
 }
 static NTSTATUS APIENTRY StopCapture(HANDLE adapter,const DXGKARG_STOPCAPTURE *p) {
     UNREFERENCED_PARAMETER(adapter);UNREFERENCED_PARAMETER(p);return STATUS_SUCCESS;
@@ -652,7 +689,19 @@ static VOID CaptureTdrDiagPre(A830_ADAPTER *a,ULONGLONG snap[24]) {
     snap[22]=firstHwFence;
     snap[23]=firstWddm;
 }
+/* A VM0 translation fault with BOTH hardware and scheduler latched as
+   failed invalidates the shared address space. StopWorker tears down all
+   contexts, including those unrelated to the oldest IRQ fence. Decline
+   engine-only recovery before touching the queues in that one case.
+   Windows owns escalation. Ordinary hangs keep the original DDI path. */
+BOOLEAN A830NeedsAdapterRecovery(A830_ADAPTER *a) {
+    GPU *g=&a->Hardware;
+    return ReadAcquire(&a->Failed)==STATUS_DEVICE_HARDWARE_ERROR &&
+        ReadAcquire((volatile LONG *)&g->Fault)==STATUS_DEVICE_HARDWARE_ERROR &&
+        ReadAcquire(&g->VmFaultState)==2 && (g->VmFaultFsr&2u)!=0;
+}
 static NTSTATUS ResetToFence(A830_ADAPTER *a,ULONG aborted[A830_NODE_COUNT]) {
+    InterlockedExchange(&a->ResetStage,1);
     ULONGLONG diag[24];
     ULONGLONG hang[16];
     CaptureTdrDiagPre(a,diag);
@@ -682,10 +731,18 @@ static NTSTATUS ResetToFence(A830_ADAPTER *a,ULONG aborted[A830_NODE_COUNT]) {
     hang[15]=a->Memory.PresentStaging.Physical;
     InterlockedExchange(&a->Resetting,1);
     KeClearEvent(&a->ResetDone);
+    /* Discard stale failure notification state from the previous generation
+       so a restarted worker cannot report it again. */
+    InterlockedExchange64(&a->FaultFence,0);
+    InterlockedExchange((volatile LONG *)&a->Hardware.HangCause,0);
+    a->Hardware.LastRbbmIntStatus=0;
+    InterlockedExchange(&a->ResetStage,2);
     ULONG boundary[A830_NODE_COUNT];A830FreezeFences(a,boundary);StopWorker(a);
     NTSTATUS status;
+    InterlockedExchange(&a->ResetStage,6);
     if(a->BridgeAttached)status=A830BridgeReset();
     else {GpuStop(&a->Hardware);status=GpuStart(&a->Hardware);}
+    InterlockedExchange(&a->ResetStage,7);
     if(NT_SUCCESS(status))status=A830Map(a,&a->Memory.Segment,A830_SEGMENT_ADDRESS);
     if(NT_SUCCESS(status))status=A830Map(a,&a->Memory.Commands,A830_COMMAND_ADDRESS);
     if(NT_SUCCESS(status) && a->Memory.PresentStaging.Mdl)status=A830Map(a,&a->Memory.PresentStaging,A830_PRESENT_STAGING_ADDRESS);
@@ -696,9 +753,12 @@ static NTSTATUS ResetToFence(A830_ADAPTER *a,ULONG aborted[A830_NODE_COUNT]) {
            Do not use Hardware.Submitted: scanout copies have private fences. */
         for(ULONG node=0;node<A830_NODE_COUNT;node++)a->Completed[node]=aborted[node]=boundary[node];
     }
+    InterlockedExchange(&a->ResetStage,8);
+    if(NT_SUCCESS(status))status=StartWorker(a);
     A830SetFailure(a,NT_SUCCESS(status)?0:status);InterlockedExchange(&a->PreemptPending,0);
     InterlockedExchange(&a->Resetting,0);
     KeSetEvent(&a->ResetDone,IO_NO_INCREMENT,FALSE);
+    InterlockedExchange(&a->ResetStage,NT_SUCCESS(status)?9:10);
     diag[20]=((ULONGLONG)(ULONG)ReadAcquire(&a->Generation)<<32)|(ULONG)status;
     diag[21]=((ULONGLONG)boundary[1]<<32)|boundary[0];
     if(KeGetCurrentIrql()==PASSIVE_LEVEL) {
@@ -708,10 +768,13 @@ static NTSTATUS ResetToFence(A830_ADAPTER *a,ULONG aborted[A830_NODE_COUNT]) {
     return status;
 }
 static NTSTATUS APIENTRY Reset(HANDLE adapter) {
-    ULONG aborted[A830_NODE_COUNT]={0};return ResetToFence(adapter,aborted);
+    A830_ADAPTER *a=adapter;InterlockedIncrement(&a->ResetAdapterCalls);
+    ULONG aborted[A830_NODE_COUNT]={0};return ResetToFence(a,aborted);
 }
 static NTSTATUS APIENTRY Restart(HANDLE adapter) {
-    A830_ADAPTER *a=adapter;if(a->Failed)return (NTSTATUS)a->Failed;
+    A830_ADAPTER *a=adapter;InterlockedIncrement(&a->RestartCalls);
+    if(a->Thread)return STATUS_SUCCESS;
+    if(a->Failed)return (NTSTATUS)a->Failed;
     return StartWorker(a);
 }
 static NTSTATUS APIENTRY EngineGroup(HANDLE adapter,DXGKARG_QUERYDEPENDENTENGINEGROUP *p) {
@@ -724,6 +787,11 @@ static NTSTATUS APIENTRY EngineStatus(HANDLE adapter,DXGKARG_QUERYENGINESTATUS *
 }
 static NTSTATUS APIENTRY ResetEngine(HANDLE adapter,DXGKARG_RESETENGINE *p) {
     A830_ADAPTER *a=adapter;if(p->NodeOrdinal>=A830_NODE_COUNT || p->EngineOrdinal)return STATUS_INVALID_PARAMETER;
+    InterlockedIncrement(&a->ResetEngineCalls);
+    if(A830NeedsAdapterRecovery(a)) {
+        InterlockedIncrement(&a->ResetEngineDeclined);
+        return STATUS_UNSUCCESSFUL;
+    }
     ULONG aborted[A830_NODE_COUNT]={0};NTSTATUS status=ResetToFence(a,aborted);
     if(NT_SUCCESS(status))p->LastAbortedFenceId=aborted[p->NodeOrdinal];
     return NT_SUCCESS(status)?Restart(a):status;

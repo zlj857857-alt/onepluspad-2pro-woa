@@ -327,9 +327,17 @@ static VOID CollectClientDeferred(A830_BRIDGE *g,A830_CLIENT *c) {
     }
     if(!c->Deferred.Pending){c->Deferred.Fence=0;UnqueueClientDeferred(c);}
 }
-VOID A830BridgeCollectShared(VOID) {
-    if(!InterlockedCompareExchange(&Bridge.DeferredPending,0,0))return;
-    KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
+BOOLEAN A830BridgeCollectShared(VOID) {
+    if(!InterlockedCompareExchange(&Bridge.DeferredPending,0,0))return TRUE;
+    /* Optional garbage collection must not hold up the scheduler's fault
+       notification or thread exit. STATUS_TIMEOUT is NT_SUCCESS too. */
+    LARGE_INTEGER poll={0};
+    NTSTATUS lock=KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,&poll);
+    if(lock==STATUS_TIMEOUT || !NT_SUCCESS(lock))return FALSE;
+    if(lock!=STATUS_SUCCESS){KeReleaseMutex(&Bridge.Lock,FALSE);return FALSE;}
+    if(Bridge.Adapter && (ReadAcquire(&Bridge.Adapter->Stopping) || ReadAcquire(&Bridge.Adapter->Failed))){
+        KeReleaseMutex(&Bridge.Lock,FALSE);return TRUE;
+    }
     PLIST_ENTRY entry=Bridge.DeferredClients.Flink;
     while(entry!=&Bridge.DeferredClients) {
         A830_CLIENT *c=CONTAINING_RECORD(entry,A830_CLIENT,DeferredEntry);entry=entry->Flink;
@@ -337,6 +345,7 @@ VOID A830BridgeCollectShared(VOID) {
     }
     CollectSharedPending();
     KeReleaseMutex(&Bridge.Lock,FALSE);
+    return TRUE;
 }
 VOID A830SharedDestroy(A830_ALLOCATION *allocation) {
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
@@ -496,14 +505,18 @@ VOID A830ReleasePrepared(A830_PREPARED *p) {
     KeReleaseSpinLock(&p->Client->RefLock,old);
     ExFreeToNPagedLookasideList(&Bridge.PreparedPool,p);
 }
+/* Bridge is a singleton. Keep the count independent of adapter lifetime. */
+volatile LONG A830ClientDrainCount;
 static VOID DrainClient(A830_CLIENT *c) {
     c->Draining=TRUE;
+    InterlockedIncrement(&A830ClientDrainCount);
     KeReleaseMutex(&Bridge.Lock,FALSE);
     while(InterlockedCompareExchange(&c->PendingRefs,0,0)) {
         KeClearEvent(&c->Drained);
         if(InterlockedCompareExchange(&c->PendingRefs,0,0))KeWaitForSingleObject(&c->Drained,Executive,KernelMode,FALSE,NULL);
     }
     KeWaitForSingleObject(&Bridge.Lock,Executive,KernelMode,FALSE,NULL);
+    InterlockedDecrement(&A830ClientDrainCount);
     KIRQL old;KeAcquireSpinLock(&c->RefLock,&old);KeReleaseSpinLock(&c->RefLock,old);
     c->Draining=FALSE;
 }

@@ -77,6 +77,17 @@ NTSTATUS GpuBind(GPU *g,PHYSICAL_ADDRESS registers,ULONG length) {
     }
     g->Stage=1;return STATUS_SUCCESS;
 }
+static VOID CaptureVm0Fault(GPU *g,PUCHAR cb,ULONG fsr) {
+    /* TF on the graphics bank. Do not read FAR after clearing the FSR.
+       These are the same 32-bit register reads used by CaptureTdrDiag.
+       No walks, allocations, printing, registry or waits at interrupt level. */
+    if(!(fsr&2u) || InterlockedCompareExchange(&g->VmFaultState,1,0)!=0)return;
+    g->VmFaultTime=KeQueryInterruptTime();
+    g->VmFaultFsr=fsr;
+    g->VmFaultFar=((ULONGLONG)GpuRead(cb,0x64)<<32)|GpuRead(cb,0x60);
+    g->VmFaultSyn=GpuRead(cb,0x68);
+    InterlockedExchange(&g->VmFaultState,2);
+}
 BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
     if(!g->Powered)return FALSE;
     ULONG value=0;
@@ -114,6 +125,7 @@ BOOLEAN GpuInterrupt(GPU *g,ULONG index) {
         if(index>3 && !(value&0xC00001FEu))return FALSE;
         if(value){
             if(index>3) {
+                if(index==4)CaptureVm0Fault(g,m+g->CbBase,value);
                 GpuWrite(m,offset-0x58,GpuRead(m,offset-0x58)&~0x40u);
 
             } else GpuWrite(m,0,GpuRead(m,0)&~0x24u);
