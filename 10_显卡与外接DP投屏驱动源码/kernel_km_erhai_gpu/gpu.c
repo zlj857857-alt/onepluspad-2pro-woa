@@ -240,6 +240,8 @@ static NTSTATUS Core(GPU *g) {
     return status;
 }
 static NTSTATUS StartLocked(GPU *g) {
+    /* The previous stop has powered down and synchronized interrupts. */
+    InterlockedExchange(&g->VmFaultState,0);
     KIRQL contextIrql;KeAcquireSpinLock(&g->RingLock,&contextIrql);g->LastContextValid=FALSE;g->LastContextCookie=g->LastRoot=0;KeReleaseSpinLock(&g->RingLock,contextIrql);
     if(g->StatusBuffer.Cpu)InterlockedIncrement((volatile LONG *)&((GPU_STATUS *)g->StatusBuffer.Cpu)->Generation);
     GpuSetFault(g,0);g->Submitted=0;g->Sequence=0;g->GmuResetReleased=FALSE;
