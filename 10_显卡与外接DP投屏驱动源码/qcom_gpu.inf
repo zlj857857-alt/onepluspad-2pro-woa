@@ -85,9 +85,9 @@ vpu35_4v.mbn
 [Driver.Render]
 HKR,,VulkanDriverName,0x00010000,"%13%\freedreno_icd.json","%13%\freedreno_icd_x64.json"
 HKR,,VulkanDriverNameWow,0x00010000,"%13%\freedreno_icd_x86.json"
-HKR,,UserModeDriverName,0x00010000,"%13%\a830_umd.dll","%13%\a830_umd.dll","%13%\a830_umd.dll","%13%\a830_d3d12umd.dll"
+HKR,,UserModeDriverName,0x00010000,"<>","%13%\a830_umd.dll","%13%\a830_umd.dll","%13%\a830_d3d12umd.dll"
 HKR,,UserModeDriverNameD3D12,0x00000000,"%13%\a830_d3d12umd.dll"
-HKR,,UserModeDriverNameWow,0x00010000,"%13%\a830_umd_x86.dll","%13%\a830_umd_x86.dll","%13%\a830_umd_x86.dll","%13%\a830_d3d12umd_x86.dll"
+HKR,,UserModeDriverNameWow,0x00010000,"<>","%13%\a830_umd_x86.dll","%13%\a830_umd_x86.dll","%13%\a830_d3d12umd_x86.dll"
 HKR,,UserModeDriverNameD3D12Wow,0x00000000,"%13%\a830_d3d12umd_x86.dll"
 HKR,,InstalledDisplayDrivers,0x00010000,a830_umd
 HKR,,OpenGLDriverName,0x00000000,"%13%\a830_gl.dll"
